@@ -214,15 +214,29 @@ class RouteDiscoveryTests(unittest.TestCase):
         with patch("watcher.route_watch.socket.gethostbyname", side_effect=lambda name: addresses[name]):
             return self.watcher.discover_nodes()
 
-    def test_region_whose_probe_ip_left_the_speedtest_list_is_skipped(self):
+    def test_probe_in_the_speedtest_subnet_is_measured_and_marked(self):
         # 2026-12-05: Misaka moved TW Premium Plus to .97, ping.sx still .130.
         nodes = self.discover_with_speedtests(
             {"HK": "45.11.104.140", "TW": "45.150.242.97", "JP": "103.170.232.190"}
         )
+        self.assertEqual([item["id"] for item in nodes], ["234", "232", "158"])
+        self.assertEqual(self.watcher.skipped_regions, {})
+        self.assertEqual(
+            self.watcher.subnet_regions,
+            {"TW": {"probe_id": "232", "probe_ipv4": "45.150.242.130", "official": ["45.150.242.97"]}},
+        )
+        self.assertEqual(nodes[1]["official_ipv4"], ["45.150.242.97"])
+        self.assertNotIn("official_ipv4", nodes[0])
+
+    def test_region_whose_probe_ip_is_outside_the_speedtest_subnet_is_skipped(self):
+        nodes = self.discover_with_speedtests(
+            {"HK": "45.11.104.140", "TW": "45.150.243.97", "JP": "103.170.232.190"}
+        )
         self.assertEqual([item["id"] for item in nodes], ["234", "158"])
         self.assertEqual(list(self.watcher.skipped_regions), ["TW"])
         self.assertIn("45.150.242.130", self.watcher.skipped_regions["TW"])
-        self.assertIn("45.150.242.97", self.watcher.skipped_regions["TW"])
+        self.assertIn("45.150.243.97", self.watcher.skipped_regions["TW"])
+        self.assertEqual(self.watcher.subnet_regions, {})
 
     def test_no_region_passing_fails_the_cycle(self):
         with self.assertRaises(RouteWatchError):
@@ -441,6 +455,60 @@ class RouteLifecycleTests(unittest.TestCase):
         self.assertIn("台湾恢复检测", self.messages[1])
         self.assertEqual(self.store.data["skipped_regions"], {})
         self.assertNotIn("skipped", self.store.data["nodes"]["232"])
+
+    def test_subnet_fallback_is_told_once_and_the_switch_to_the_new_ip(self):
+        base = snapshot(["AS917", "AS4134"])
+        self.set_snapshots([base] * 8)
+        old_tw = dict(node("TW", "232"), test_ipv4="45.150.242.130", official_ipv4=["45.150.242.97"])
+        note = {"probe_id": "232", "probe_ipv4": "45.150.242.130", "official": ["45.150.242.97"]}
+
+        def subnet():
+            self.watcher.subnet_regions = {"TW": dict(note)}
+            return [node(), old_tw]
+
+        self.watcher.discover_nodes = subnet
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("台湾先用旧测试点测", self.messages[0])
+        self.assertIn("45.150.242.130", self.messages[0])
+        self.assertIn("45.150.242.97", self.messages[0])
+        self.assertIn("232:telecom", self.store.data["routes"])
+        status = "\n".join(format_route_status(self.store.data))
+        self.assertIn("不一致，同一网段", status)
+
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+
+        new_tw = dict(node("TW", "240"), test_ipv4="45.150.242.97")
+        self.watcher.discover_nodes = lambda: [node(), new_tw]
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("ping.sx 测试点已换到官网 IP", self.messages[1])
+        self.assertIn("测试点 240（45.150.242.97）", self.messages[1])
+        self.assertEqual(self.store.data["subnet_regions"], {})
+
+    def test_skipped_region_back_on_the_subnet_fallback_sends_one_message(self):
+        base = snapshot(["AS917", "AS4134"])
+        self.set_snapshots([base] * 4)
+
+        def skip_tw():
+            self.watcher.skipped_regions = {"TW": "no match"}
+            return [node()]
+
+        self.watcher.discover_nodes = skip_tw
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+
+        def subnet():
+            self.watcher.subnet_regions = {
+                "TW": {"probe_id": "232", "probe_ipv4": "45.150.242.130", "official": ["45.150.242.97"]}
+            }
+            return [node(), node("TW", "232")]
+
+        self.watcher.discover_nodes = subnet
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("台湾先用旧测试点测", self.messages[1])
 
     def test_failure_preserves_confirmed_baseline(self):
         base = snapshot(["AS917", "AS4134"])

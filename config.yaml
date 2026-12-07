@@ -11,6 +11,11 @@ route_watch:
   # then one on recovery). A region whose ping.sx probe IP no longer matches
   # Misaka's speedtest IP is skipped (TG once) while the others go on.
   failure_alert_after: 3
+  # 2026-12-07 (user): a probe IP only in the same /24 as Misaka's speedtest
+  # IP (TW: ping.sx .130, Misaka .97 since 12-05) is still measured, marked,
+  # with a TG; when ping.sx switches to the official IP: TG + strict again.
+  # 0 = skip such a region instead.
+  subnet_fallback_prefix: 24
   focus_regions:
     - HK
     - TW

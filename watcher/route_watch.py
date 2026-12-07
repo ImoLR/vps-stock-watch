@@ -73,6 +73,7 @@ def empty_route_state() -> Dict[str, Any]:
         "consecutive_failures": 0,
         "outage_alerted_at": None,
         "skipped_regions": {},
+        "subnet_regions": {},
         "nodes": {},
         "targets": {},
         "routes": {},
@@ -230,6 +231,9 @@ class MisakaRouteWatcher:
         self.request_count = 0
         # Focus regions left out of this cycle by discover_nodes: country -> reason.
         self.skipped_regions: Dict[str, str] = {}
+        # Focus regions measured from a probe whose IP is only in the same
+        # subnet as Misaka's speedtest IP: country -> {probe_ipv4, official}.
+        self.subnet_regions: Dict[str, Dict[str, Any]] = {}
         self._cycle_lock = threading.Lock()
 
     def run_cycle(self) -> bool:
@@ -246,6 +250,7 @@ class MisakaRouteWatcher:
         self.request_count = 0
         raw_attempts: Dict[str, Any] = {}
         self.skipped_regions = {}
+        self.subnet_regions = {}
         try:
             nodes = self.discover_nodes()
             targets = self._targets()
@@ -262,6 +267,7 @@ class MisakaRouteWatcher:
                     key = self.route_key(node, target)
                     snapshots[key] = snapshot
             previous_skipped = dict(self.store.data.get("skipped_regions") or {})
+            previous_subnet = dict(self.store.data.get("subnet_regions") or {})
             outage_alerted_at = self.store.data.get("outage_alerted_at")
             changes = self._record_success(
                 nodes, targets, snapshots, cache, org_cache, time.monotonic() - started
@@ -269,19 +275,34 @@ class MisakaRouteWatcher:
             from .telegram import (
                 format_route_recovery,
                 format_route_region_back,
+                format_route_region_matched,
                 format_route_region_skipped,
+                format_route_region_subnet,
             )
 
             messages = []
             if outage_alerted_at:
                 messages.append(format_route_recovery(outage_alerted_at))
             skipped = self.store.data.get("skipped_regions") or {}
+            subnet = self.store.data.get("subnet_regions") or {}
             for country, entry in skipped.items():
                 if country not in previous_skipped:
                     messages.append(format_route_region_skipped(country, entry["reason"]))
+            for country, entry in subnet.items():
+                if country not in previous_subnet:
+                    messages.append(format_route_region_subnet(country, entry))
             for country, entry in previous_skipped.items():
-                if country not in skipped:
+                # Back on the subnet fallback: the message above says so.
+                if country not in skipped and country not in subnet:
                     messages.append(format_route_region_back(country, entry.get("since")))
+            for country, entry in previous_subnet.items():
+                if country in subnet or country in skipped:
+                    continue
+                matched = next(
+                    (item for item in nodes if item.get("country_code") == country), None
+                )
+                if matched:
+                    messages.append(format_route_region_matched(country, entry, matched))
             messages.extend(self._change_messages(changes, targets))
             for message in messages:
                 self._send(message)
@@ -358,13 +379,14 @@ class MisakaRouteWatcher:
             focus = ["HK", "TW", "JP"]
         selected = []
         self.skipped_regions = {}
+        self.subnet_regions = {}
         for country in focus:
             try:
                 selected.append(self._discover_region(directory, region_map, country))
             except RegionSkipped as exc:
                 # One region failing its checks (e.g. Misaka renumbered its
                 # speedtest IP before ping.sx followed) must not stop the
-                # others; it is skipped and reported, never measured loosely.
+                # others; it is skipped and reported.
                 LOG.warning("Misaka Route Watch skipped %s: %s", country, exc)
                 self.skipped_regions[country] = str(exc)
         if not selected:
@@ -404,18 +426,28 @@ class MisakaRouteWatcher:
         level = str(chosen.get("description")).strip()
         ipv6 = self._matching_speedtest(region, level, ipv4, 6)
         official_ipv4 = self._matching_speedtest(region, level, ipv4, 4)
+        subnet_note = None
         if official_ipv4 != ipv4:
-            raise RegionSkipped(
-                "probe %s (%s) does not match Misaka %s %s speedtest IPv4 (%s)"
-                % (
-                    chosen.get("id"),
-                    ipv4,
-                    country,
-                    level,
-                    ", ".join(self._speedtest_ipv4s(region, level)) or "none",
+            officials = self._speedtest_ipv4s(region, level)
+            if not self._same_subnet(ipv4, officials):
+                raise RegionSkipped(
+                    "probe %s (%s) does not match Misaka %s %s speedtest IPv4 (%s)"
+                    % (chosen.get("id"), ipv4, country, level, ", ".join(officials) or "none")
                 )
+            # User, 2026-12-07: Misaka moved its TW speedtest to another host
+            # in the same subnet before ping.sx followed. Same line, so keep
+            # measuring from the probe (marked) until ping.sx catches up.
+            subnet_note = {
+                "probe_id": str(chosen.get("id")),
+                "probe_ipv4": ipv4,
+                "official": officials,
+            }
+            self.subnet_regions[country] = subnet_note
+            LOG.warning(
+                "Misaka Route Watch %s probe %s (%s) is only in the subnet of the speedtest IPv4 (%s)",
+                country, chosen.get("id"), ipv4, ", ".join(officials),
             )
-        return {
+        node = {
             "id": str(chosen["id"]),
             "probe_id": int(chosen["id"]),
             "slug": str(chosen.get("slug") or ""),
@@ -431,6 +463,20 @@ class MisakaRouteWatcher:
             "region_id": str(region.get("id") or ""),
             "link": str(chosen.get("link") or ""),
         }
+        if subnet_note:
+            node["classification_evidence"] = "probe IPv4 in the same subnet as the region speedtest"
+            node["official_ipv4"] = list(subnet_note["official"])
+        return node
+
+    def _same_subnet(self, ipv4: str, officials: List[str]) -> bool:
+        prefix = int(self.config.get("subnet_fallback_prefix", 24))
+        if prefix <= 0:
+            return False
+        try:
+            network = ipaddress.ip_network("%s/%d" % (ipv4, prefix), strict=False)
+            return any(ipaddress.ip_address(item) in network for item in officials)
+        except ValueError:
+            return False
 
     @staticmethod
     def _speedtest_ipv4s(region: Dict[str, Any], level: str) -> List[str]:
@@ -781,6 +827,13 @@ class MisakaRouteWatcher:
                 and node_id not in node_map
             ):
                 node_map[node_id] = dict(node, skipped=True)
+        old_subnet = previous.get("subnet_regions") or {}
+        subnet = {
+            country: dict(
+                note, since=(old_subnet.get(country) or {}).get("since") or now
+            )
+            for country, note in self.subnet_regions.items()
+        }
         updated.update(
             {
                 "initialized": True,
@@ -790,6 +843,7 @@ class MisakaRouteWatcher:
                 "consecutive_failures": 0,
                 "outage_alerted_at": None,
                 "skipped_regions": skipped,
+                "subnet_regions": subnet,
                 "nodes": node_map,
                 "targets": target_map,
                 "routes": routes,

@@ -966,7 +966,7 @@ def format_route_changes(changes: List[Any], operator_target_count: int) -> str:
         "<b>🛣 Misaka 线路变化</b>",
         "",
         "节点：%s %s" % (html.escape(str(node.get("location"))), html.escape(str(node.get("level")))),
-        "Test IPv4：%s" % html.escape(str(node.get("test_ipv4"))),
+        "Test IPv4：%s%s" % (html.escape(str(node.get("test_ipv4"))), html.escape(_subnet_note(node))),
         "方向：回程（Misaka → 中国大陆）",
         "运营商：%s" % html.escape(_operator_name(operator)),
         "目标：%s" % html.escape(target_labels),
@@ -1031,10 +1031,49 @@ def format_route_region_skipped(country: str, reason: str) -> str:
             "",
             "原因：%s" % html.escape(reason[:300]),
             "",
-            "ping.sx 测试点和 Misaka 官网测速 IP 对不上时不测，免得测错机器；"
+            "ping.sx 测试点和 Misaka 官网测速 IP 连同一网段都不是，不测，免得测错机器；"
             "其他地区照常检测，对上了自动恢复并通知。",
         ]
     )
+
+
+def format_route_region_subnet(country: str, entry: Dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "<b>⚠️ Misaka 线路监控：%s先用旧测试点测</b>" % html.escape(_region_name(country)),
+            "",
+            "ping.sx 测试点 %s：%s"
+            % (html.escape(str(entry.get("probe_id"))), html.escape(str(entry.get("probe_ipv4")))),
+            "官网测速 IP：%s" % html.escape("、".join(entry.get("official") or []) or "无"),
+            "",
+            "两个 IP 在同一网段，应该是同一条线路换了机器，ping.sx 还没跟上。先从旧测试点接着测，"
+            "这期间的线路变化消息会注明；ping.sx 换到官网 IP 后自动改测新的并通知。",
+        ]
+    )
+
+
+def format_route_region_matched(
+    country: str, entry: Dict[str, Any], node: Dict[str, Any]
+) -> str:
+    return "\n".join(
+        [
+            "<b>✅ Misaka 线路监控：%s的 ping.sx 测试点已换到官网 IP</b>"
+            % html.escape(_region_name(country)),
+            "",
+            "原来测的：测试点 %s（%s）"
+            % (html.escape(str(entry.get("probe_id"))), html.escape(str(entry.get("probe_ipv4")))),
+            "现在测的：测试点 %s（%s），和官网一致"
+            % (html.escape(str(node.get("id"))), html.escape(str(node.get("test_ipv4")))),
+            "",
+            "已恢复严格核对，以后从这个测试点测。",
+        ]
+    )
+
+
+def _subnet_note(node: Dict[str, Any]) -> str:
+    if not node.get("official_ipv4"):
+        return ""
+    return "（测试点 IP 和官网测速 IP %s 不一致，同一网段）" % "、".join(node["official_ipv4"])
 
 
 def format_route_region_back(country: str, since: Optional[str]) -> str:
@@ -1093,7 +1132,8 @@ def format_route_status(
                     html.escape(str(node.get("level"))),
                     "（暂停检测，下面是暂停前的结果）" if node.get("skipped") else "",
                 ),
-                "Test IPv4：%s" % html.escape(str(node.get("test_ipv4"))),
+                "Test IPv4：%s%s"
+                % (html.escape(str(node.get("test_ipv4"))), html.escape(_subnet_note(node))),
             ]
             if node.get("test_ipv6"):
                 lines.append("Test IPv6（仅记录）：%s" % html.escape(str(node["test_ipv6"])))
