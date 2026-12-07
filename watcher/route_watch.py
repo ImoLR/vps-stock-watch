@@ -257,15 +257,43 @@ class MisakaRouteWatcher:
             cache = deepcopy(self.store.data.get("asn_cache", {}))
             org_cache = deepcopy(self.store.data.get("asn_org_cache", {}))
             snapshots: Dict[str, Dict[str, Any]] = {}
+            measured = []
             for node in nodes:
-                for target in targets:
-                    raw = self.measure(node, target)
-                    raw_attempts[self.route_key(node, target)] = raw
-                    snapshot = self.enrich_and_normalize(
-                        raw, node, target, cache, org_cache
+                node_snapshots = {}
+                try:
+                    for target in targets:
+                        raw = self.measure(node, target)
+                        raw_attempts[self.route_key(node, target)] = raw
+                        snapshot = self.enrich_and_normalize(
+                            raw, node, target, cache, org_cache
+                        )
+                        node_snapshots[self.route_key(node, target)] = snapshot
+                except RouteWatchError as exc:
+                    if not node.get("official_ipv4"):
+                        raise
+                    # A subnet-fallback probe that cannot measure (TW 232 on
+                    # 12-07: ping.sx fails the task at once) only skips its region.
+                    country = str(node.get("country_code"))
+                    LOG.warning("Misaka Route Watch skipped %s: %s", country, exc)
+                    self.subnet_regions.pop(country, None)
+                    self.skipped_regions[country] = (
+                        "old probe %s (%s) cannot measure (%s); Misaka speedtest IPv4 is %s"
+                        % (
+                            node.get("id"),
+                            node.get("test_ipv4"),
+                            exc,
+                            ", ".join(node["official_ipv4"]),
+                        )
                     )
-                    key = self.route_key(node, target)
-                    snapshots[key] = snapshot
+                    continue
+                snapshots.update(node_snapshots)
+                measured.append(node)
+            if not measured:
+                raise RouteWatchError(
+                    "no Misaka region could be measured: %s"
+                    % "; ".join("%s: %s" % item for item in self.skipped_regions.items())
+                )
+            nodes = measured
             previous_skipped = dict(self.store.data.get("skipped_regions") or {})
             previous_subnet = dict(self.store.data.get("subnet_regions") or {})
             outage_alerted_at = self.store.data.get("outage_alerted_at")
@@ -623,6 +651,10 @@ class MisakaRouteWatcher:
                 if task_id and message == "M/%s/C" % task_id:
                     complete = True
                     break
+                if task_id and message == "M/%s/F" % task_id:
+                    raise RouteWatchError(
+                        "Misaka LG probe %s failed the MTR task" % node["probe_id"]
+                    )
                 if task_id and message.startswith("M/%s/" % task_id):
                     self._parse_mtr_frame(message, task_id, hops)
         finally:

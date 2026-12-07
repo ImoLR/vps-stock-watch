@@ -1031,8 +1031,8 @@ def format_route_region_skipped(country: str, reason: str) -> str:
             "",
             "原因：%s" % html.escape(reason[:300]),
             "",
-            "ping.sx 测试点和 Misaka 官网测速 IP 连同一网段都不是，不测，免得测错机器；"
-            "其他地区照常检测，对上了自动恢复并通知。",
+            "ping.sx 测试点和 Misaka 官网测速 IP 连同一网段都不是、或者测试点本身测不了时，这个地区不测；"
+            "其他地区照常检测，恢复后自动通知。",
         ]
     )
 

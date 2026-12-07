@@ -487,6 +487,36 @@ class RouteLifecycleTests(unittest.TestCase):
         self.assertIn("测试点 240（45.150.242.97）", self.messages[1])
         self.assertEqual(self.store.data["subnet_regions"], {})
 
+    def test_subnet_fallback_probe_that_cannot_measure_skips_only_its_region(self):
+        base = snapshot(["AS917", "AS4134"])
+        self.set_snapshots([base] * 4)
+        old_tw = dict(node("TW", "232"), test_ipv4="45.150.242.130", official_ipv4=["45.150.242.97"])
+
+        def subnet():
+            self.watcher.subnet_regions = {
+                "TW": {"probe_id": "232", "probe_ipv4": "45.150.242.130", "official": ["45.150.242.97"]}
+            }
+            return [node(), old_tw]
+
+        def measure(item, _target):
+            if item["id"] == "232":
+                raise RouteWatchError("Misaka LG probe 232 failed the MTR task")
+            return {"raw": True}
+
+        self.watcher.discover_nodes = subnet
+        self.watcher.measure = measure
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertIn("234:telecom", self.store.data["routes"])
+        self.assertNotIn("232:telecom", self.store.data["routes"])
+        self.assertEqual(self.store.data["subnet_regions"], {})
+        self.assertIn("cannot measure", self.store.data["skipped_regions"]["TW"]["reason"])
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("台湾暂停检测", self.messages[0])
+
+        self.watcher.discover_nodes = lambda: [old_tw]
+        self.watcher.subnet_regions = {}
+        self.assertFalse(self.watcher.run_cycle())
+
     def test_skipped_region_back_on_the_subnet_fallback_sends_one_message(self):
         base = snapshot(["AS917", "AS4134"])
         self.set_snapshots([base] * 4)
