@@ -42,6 +42,10 @@ class RouteWatchError(RuntimeError):
     pass
 
 
+class RegionSkipped(RouteWatchError):
+    """One focus region fails its checks; the others are still measured."""
+
+
 @dataclass
 class RouteChange:
     route_key: str
@@ -67,6 +71,8 @@ def empty_route_state() -> Dict[str, Any]:
         "last_change_at": None,
         "last_error": None,
         "consecutive_failures": 0,
+        "outage_alerted_at": None,
+        "skipped_regions": {},
         "nodes": {},
         "targets": {},
         "routes": {},
@@ -222,6 +228,8 @@ class MisakaRouteWatcher:
             float(config.get("asn_timeout_seconds", 5))
         )
         self.request_count = 0
+        # Focus regions left out of this cycle by discover_nodes: country -> reason.
+        self.skipped_regions: Dict[str, str] = {}
         self._cycle_lock = threading.Lock()
 
     def run_cycle(self) -> bool:
@@ -237,6 +245,7 @@ class MisakaRouteWatcher:
         started = time.monotonic()
         self.request_count = 0
         raw_attempts: Dict[str, Any] = {}
+        self.skipped_regions = {}
         try:
             nodes = self.discover_nodes()
             targets = self._targets()
@@ -252,15 +261,30 @@ class MisakaRouteWatcher:
                     )
                     key = self.route_key(node, target)
                     snapshots[key] = snapshot
+            previous_skipped = dict(self.store.data.get("skipped_regions") or {})
+            outage_alerted_at = self.store.data.get("outage_alerted_at")
             changes = self._record_success(
                 nodes, targets, snapshots, cache, org_cache, time.monotonic() - started
             )
-            for message in self._change_messages(changes, targets):
-                if self.notify:
-                    try:
-                        self.notify(message)
-                    except Exception:
-                        LOG.exception("Misaka Route Watch Telegram notification failed")
+            from .telegram import (
+                format_route_recovery,
+                format_route_region_back,
+                format_route_region_skipped,
+            )
+
+            messages = []
+            if outage_alerted_at:
+                messages.append(format_route_recovery(outage_alerted_at))
+            skipped = self.store.data.get("skipped_regions") or {}
+            for country, entry in skipped.items():
+                if country not in previous_skipped:
+                    messages.append(format_route_region_skipped(country, entry["reason"]))
+            for country, entry in previous_skipped.items():
+                if country not in skipped:
+                    messages.append(format_route_region_back(country, entry.get("since")))
+            messages.extend(self._change_messages(changes, targets))
+            for message in messages:
+                self._send(message)
             LOG.info(
                 "Misaka Route Watch success nodes=%d targets=%d routes=%d baseline=%s changes=%d requests=%d duration=%.3fs",
                 len(nodes),
@@ -277,7 +301,33 @@ class MisakaRouteWatcher:
             self.store.record_failure(
                 "%s: %s" % (type(exc).__name__, exc), raw_attempts
             )
+            # Like a stock provider's outage alert: one TG per outage, after
+            # a few failed cycles in a row so one DNS timeout stays quiet.
+            data = self.store.data
+            if not data.get("outage_alerted_at") and int(
+                data.get("consecutive_failures", 0)
+            ) >= int(self.config.get("failure_alert_after", 3)):
+                from .telegram import format_route_outage
+
+                data["outage_alerted_at"] = utc_now()
+                self.store.save()
+                self._send(
+                    format_route_outage(
+                        data.get("last_success_at"),
+                        data.get("last_error"),
+                        int(data["consecutive_failures"]),
+                    )
+                )
             return False
+
+    def _send(self, message: str) -> None:
+        if not self.notify:
+            LOG.info("Misaka Route Watch notification disabled: %s", message.replace("\n", " | "))
+            return
+        try:
+            self.notify(message)
+        except Exception:
+            LOG.exception("Misaka Route Watch Telegram notification failed")
 
     def discover_nodes(self) -> List[Dict[str, Any]]:
         directory_url = str(
@@ -307,56 +357,91 @@ class MisakaRouteWatcher:
         if not focus:
             focus = ["HK", "TW", "JP"]
         selected = []
+        self.skipped_regions = {}
         for country in focus:
-            choices = [
-                item
-                for item in directory["probes"]
-                if isinstance(item, dict)
-                and str(item.get("country", "")).upper() == country
-                and item.get("ipv4") is True
-                and str(item.get("description") or "").strip()
-            ]
-            if not choices:
-                raise RouteWatchError(
-                    "Misaka has no labeled IPv4 line probe for %s" % country
-                )
-            chosen = max(choices, key=self._level_rank)
-            region = region_map.get(country)
-            if not isinstance(region, dict):
-                raise RouteWatchError("Misaka region API is missing %s" % country)
-            hostname = str(chosen.get("test_ipv4") or "").strip()
-            if not hostname:
-                raise RouteWatchError("Misaka probe %s has no Test IPv4" % chosen.get("id"))
             try:
-                ipv4 = socket.gethostbyname(hostname)
-            except OSError:
-                raise RouteWatchError("cannot resolve Misaka Test IPv4 %s" % hostname) from None
-            level = str(chosen.get("description")).strip()
-            ipv6 = self._matching_speedtest(region, level, ipv4, 6)
-            official_ipv4 = self._matching_speedtest(region, level, ipv4, 4)
-            if official_ipv4 != ipv4:
-                raise RouteWatchError(
-                    "probe %s does not match Misaka region speedtest data" % chosen.get("id")
-                )
-            selected.append(
-                {
-                    "id": str(chosen["id"]),
-                    "probe_id": int(chosen["id"]),
-                    "slug": str(chosen.get("slug") or ""),
-                    "country_code": country,
-                    "location": str(chosen.get("location") or region.get("name") or country),
-                    "level": level,
-                    "test_ipv4_hostname": hostname,
-                    "test_ipv4": ipv4,
-                    "test_ipv6": ipv6,
-                    "ipv6_discovered_only": True,
-                    "node_type": "line",
-                    "classification_evidence": "labeled probe routing profile matched region speedtests",
-                    "region_id": str(region.get("id") or ""),
-                    "link": str(chosen.get("link") or ""),
-                }
+                selected.append(self._discover_region(directory, region_map, country))
+            except RegionSkipped as exc:
+                # One region failing its checks (e.g. Misaka renumbered its
+                # speedtest IP before ping.sx followed) must not stop the
+                # others; it is skipped and reported, never measured loosely.
+                LOG.warning("Misaka Route Watch skipped %s: %s", country, exc)
+                self.skipped_regions[country] = str(exc)
+        if not selected:
+            raise RouteWatchError(
+                "no Misaka region passed its checks: %s"
+                % "; ".join("%s: %s" % item for item in self.skipped_regions.items())
             )
         return selected
+
+    def _discover_region(
+        self,
+        directory: Dict[str, Any],
+        region_map: Dict[str, Any],
+        country: str,
+    ) -> Dict[str, Any]:
+        choices = [
+            item
+            for item in directory["probes"]
+            if isinstance(item, dict)
+            and str(item.get("country", "")).upper() == country
+            and item.get("ipv4") is True
+            and str(item.get("description") or "").strip()
+        ]
+        if not choices:
+            raise RegionSkipped("Misaka has no labeled IPv4 line probe for %s" % country)
+        chosen = max(choices, key=self._level_rank)
+        region = region_map.get(country)
+        if not isinstance(region, dict):
+            raise RegionSkipped("Misaka region API is missing %s" % country)
+        hostname = str(chosen.get("test_ipv4") or "").strip()
+        if not hostname:
+            raise RegionSkipped("Misaka probe %s has no Test IPv4" % chosen.get("id"))
+        try:
+            ipv4 = socket.gethostbyname(hostname)
+        except OSError:
+            raise RegionSkipped("cannot resolve Misaka Test IPv4 %s" % hostname) from None
+        level = str(chosen.get("description")).strip()
+        ipv6 = self._matching_speedtest(region, level, ipv4, 6)
+        official_ipv4 = self._matching_speedtest(region, level, ipv4, 4)
+        if official_ipv4 != ipv4:
+            raise RegionSkipped(
+                "probe %s (%s) does not match Misaka %s %s speedtest IPv4 (%s)"
+                % (
+                    chosen.get("id"),
+                    ipv4,
+                    country,
+                    level,
+                    ", ".join(self._speedtest_ipv4s(region, level)) or "none",
+                )
+            )
+        return {
+            "id": str(chosen["id"]),
+            "probe_id": int(chosen["id"]),
+            "slug": str(chosen.get("slug") or ""),
+            "country_code": country,
+            "location": str(chosen.get("location") or region.get("name") or country),
+            "level": level,
+            "test_ipv4_hostname": hostname,
+            "test_ipv4": ipv4,
+            "test_ipv6": ipv6,
+            "ipv6_discovered_only": True,
+            "node_type": "line",
+            "classification_evidence": "labeled probe routing profile matched region speedtests",
+            "region_id": str(region.get("id") or ""),
+            "link": str(chosen.get("link") or ""),
+        }
+
+    @staticmethod
+    def _speedtest_ipv4s(region: Dict[str, Any], level: str) -> List[str]:
+        speedtests = region.get("speedtests")
+        if not isinstance(speedtests, list):
+            return []
+        return [
+            str(_url_address(str(item.get("url") or "")))
+            for item in speedtests
+            if isinstance(item, dict) and item.get("label") == "%s (IPv4)" % level
+        ]
 
     @staticmethod
     def _level_rank(probe: Dict[str, Any]) -> Tuple[int, str]:
@@ -679,6 +764,23 @@ class MisakaRouteWatcher:
                 else:
                     entry["candidate"] = candidate
             routes[key] = entry
+        old_skipped = previous.get("skipped_regions") or {}
+        skipped = {
+            country: {
+                "reason": reason,
+                "since": (old_skipped.get(country) or {}).get("since") or now,
+            }
+            for country, reason in self.skipped_regions.items()
+        }
+        # A skipped region's node stays listed (marked) so the status shows it.
+        old_nodes = previous.get("nodes") or {}
+        for node_id, node in old_nodes.items():
+            if (
+                isinstance(node, dict)
+                and node.get("country_code") in skipped
+                and node_id not in node_map
+            ):
+                node_map[node_id] = dict(node, skipped=True)
         updated.update(
             {
                 "initialized": True,
@@ -686,6 +788,8 @@ class MisakaRouteWatcher:
                 "last_success_at": now,
                 "last_error": None,
                 "consecutive_failures": 0,
+                "outage_alerted_at": None,
+                "skipped_regions": skipped,
                 "nodes": node_map,
                 "targets": target_map,
                 "routes": routes,

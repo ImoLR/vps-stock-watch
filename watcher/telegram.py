@@ -990,6 +990,64 @@ def format_route_changes(changes: List[Any], operator_target_count: int) -> str:
     return "\n".join(lines)
 
 
+ROUTE_REGION_NAMES = {"HK": "香港", "TW": "台湾", "JP": "日本"}
+
+
+def _region_name(country: str) -> str:
+    return ROUTE_REGION_NAMES.get(str(country).upper(), str(country))
+
+
+def format_route_outage(
+    last_success: Optional[str], error: Optional[str], failures: int
+) -> str:
+    return "\n".join(
+        [
+            "<b>⚠️ Misaka 线路监控异常</b>",
+            "",
+            "连续失败：%d 轮" % failures,
+            "上次成功：%s" % _time(last_success),
+            "错误：%s" % html.escape((error or "未知")[:300]),
+            "",
+            "这期间港/台/日回程线路都没在测（库存监控不受影响）；恢复后会再通知。",
+        ]
+    )
+
+
+def format_route_recovery(alerted_at: Optional[str]) -> str:
+    return "\n".join(
+        [
+            "<b>✅ Misaka 线路监控已恢复</b>",
+            "",
+            "异常通知时间：%s" % _time(alerted_at),
+            "恢复时间：%s" % _time(datetime.now(timezone.utc).isoformat()),
+        ]
+    )
+
+
+def format_route_region_skipped(country: str, reason: str) -> str:
+    return "\n".join(
+        [
+            "<b>⚠️ Misaka 线路监控：%s暂停检测</b>" % html.escape(_region_name(country)),
+            "",
+            "原因：%s" % html.escape(reason[:300]),
+            "",
+            "ping.sx 测试点和 Misaka 官网测速 IP 对不上时不测，免得测错机器；"
+            "其他地区照常检测，对上了自动恢复并通知。",
+        ]
+    )
+
+
+def format_route_region_back(country: str, since: Optional[str]) -> str:
+    return "\n".join(
+        [
+            "<b>✅ Misaka 线路监控：%s恢复检测</b>" % html.escape(_region_name(country)),
+            "",
+            "暂停开始：%s" % _time(since),
+            "恢复时间：%s" % _time(datetime.now(timezone.utc).isoformat()),
+        ]
+    )
+
+
 def format_route_status(
     route_state: Dict[str, Any], max_length: int = STOCK_MESSAGE_LIMIT
 ) -> List[str]:
@@ -1007,6 +1065,16 @@ def format_route_status(
             "最近变化：%s" % _time(route_state.get("last_change_at")),
             "最近错误：%s" % html.escape(str(route_state.get("last_error") or "无")),
         ]
+        + [
+            "暂停检测：%s（%s 起）：%s"
+            % (
+                html.escape(_region_name(country)),
+                _time(entry.get("since")),
+                html.escape(str(entry.get("reason") or "")[:200]),
+            )
+            for country, entry in sorted((route_state.get("skipped_regions") or {}).items())
+            if isinstance(entry, dict)
+        ]
     )
     nodes = route_state.get("nodes", {})
     targets = route_state.get("targets", {})
@@ -1019,8 +1087,12 @@ def format_route_status(
             key=lambda item: (order.get(str(item[1].get("country_code")), 99), str(item[0])),
         ):
             lines = [
-                "<b>%s · %s</b>"
-                % (html.escape(str(node.get("location"))), html.escape(str(node.get("level")))),
+                "<b>%s · %s</b>%s"
+                % (
+                    html.escape(str(node.get("location"))),
+                    html.escape(str(node.get("level"))),
+                    "（暂停检测，下面是暂停前的结果）" if node.get("skipped") else "",
+                ),
                 "Test IPv4：%s" % html.escape(str(node.get("test_ipv4"))),
             ]
             if node.get("test_ipv6"):

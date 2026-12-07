@@ -188,6 +188,48 @@ class RouteDiscoveryTests(unittest.TestCase):
         self.assertEqual(nodes[1]["test_ipv6"], "2407:b9c0:b001::2")
         self.assertNotIn("233", [item["id"] for item in nodes])
 
+    def discover_with_speedtests(self, official):
+        probes = {
+            "slug": "misaka",
+            "probes": [
+                {"id": 234, "country": "HK", "location": "Hong Kong", "description": "Premium Plus", "ipv4": True, "test_ipv4": "hk-plus.test"},
+                {"id": 232, "country": "TW", "location": "Taipei", "description": "Premium Plus", "ipv4": True, "test_ipv4": "tw-plus.test"},
+                {"id": 158, "country": "JP", "location": "Tokyo", "description": "Premium Plus", "ipv4": True, "test_ipv4": "jp-plus.test"},
+            ],
+        }
+        addresses = {
+            "hk-plus.test": "45.11.104.140",
+            "tw-plus.test": "45.150.242.130",
+            "jp-plus.test": "103.170.232.190",
+        }
+        regions = [
+            {
+                "id": country,
+                "country_code": country,
+                "speedtests": [{"label": "Premium Plus (IPv4)", "url": "https://%s/" % ipv4}],
+            }
+            for country, ipv4 in official.items()
+        ]
+        self.watcher._get_json = lambda url: probes if "probe/lg" in url else regions
+        with patch("watcher.route_watch.socket.gethostbyname", side_effect=lambda name: addresses[name]):
+            return self.watcher.discover_nodes()
+
+    def test_region_whose_probe_ip_left_the_speedtest_list_is_skipped(self):
+        # 2026-12-05: Misaka moved TW Premium Plus to .97, ping.sx still .130.
+        nodes = self.discover_with_speedtests(
+            {"HK": "45.11.104.140", "TW": "45.150.242.97", "JP": "103.170.232.190"}
+        )
+        self.assertEqual([item["id"] for item in nodes], ["234", "158"])
+        self.assertEqual(list(self.watcher.skipped_regions), ["TW"])
+        self.assertIn("45.150.242.130", self.watcher.skipped_regions["TW"])
+        self.assertIn("45.150.242.97", self.watcher.skipped_regions["TW"])
+
+    def test_no_region_passing_fails_the_cycle(self):
+        with self.assertRaises(RouteWatchError):
+            self.discover_with_speedtests(
+                {"HK": "192.0.2.1", "TW": "192.0.2.2", "JP": "192.0.2.3"}
+            )
+
     def test_parser_keeps_timeouts_but_normalization_ignores_them(self):
         hops = {}
         task = "abc"
@@ -342,6 +384,63 @@ class RouteLifecycleTests(unittest.TestCase):
         route = self.store.data["routes"]["234:telecom"]
         self.assertIsNone(route.get("candidate"))
         self.assertEqual(self.messages, [])
+
+    def test_outage_alert_after_three_failures_once_then_recovery(self):
+        base = snapshot(["AS917", "AS4134"])
+        self.set_snapshots([base, base])
+        self.assertTrue(self.watcher.run_cycle())
+        working = self.watcher.measure
+        self.watcher.measure = lambda *_args: (_ for _ in ()).throw(
+            RouteWatchError("ASN DNS lookup failed")
+        )
+        for _ in range(2):
+            self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(self.messages, [])
+        self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("Misaka 线路监控异常", self.messages[0])
+        self.assertIn("连续失败：3 轮", self.messages[0])
+        self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.watcher.measure = working
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("线路监控已恢复", self.messages[1])
+        self.assertIsNone(self.store.data["outage_alerted_at"])
+
+    def test_skipped_region_is_told_once_and_again_when_back(self):
+        base = snapshot(["AS917", "AS4134"])
+        self.set_snapshots([base] * 6)
+        tw = node("TW", "232")
+        self.watcher.discover_nodes = lambda: [node(), tw]
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(self.messages, [])
+
+        def skip_tw():
+            self.watcher.skipped_regions = {"TW": "probe 232 (45.150.242.130) does not match"}
+            return [node()]
+
+        self.watcher.discover_nodes = skip_tw
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("台湾暂停检测", self.messages[0])
+        self.assertTrue(self.store.data["nodes"]["232"]["skipped"])
+        self.assertIn("232:telecom", self.store.data["routes"])
+        since = self.store.data["skipped_regions"]["TW"]["since"]
+        status = "\n".join(format_route_status(self.store.data))
+        self.assertIn("暂停检测：台湾", status)
+        self.assertIn("暂停检测，下面是暂停前的结果", status)
+
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertEqual(self.store.data["skipped_regions"]["TW"]["since"], since)
+
+        self.watcher.discover_nodes = lambda: [node(), tw]
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("台湾恢复检测", self.messages[1])
+        self.assertEqual(self.store.data["skipped_regions"], {})
+        self.assertNotIn("skipped", self.store.data["nodes"]["232"])
 
     def test_failure_preserves_confirmed_baseline(self):
         base = snapshot(["AS917", "AS4134"])

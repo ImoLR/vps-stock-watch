@@ -7,6 +7,10 @@ route_watch:
   state_path: data/route_state.json
   interval_seconds: 7200
   max_backoff_seconds: 7200
+  # 2026-12-07 (user): TG after this many failed cycles in a row (one alert,
+  # then one on recovery). A region whose ping.sx probe IP no longer matches
+  # Misaka's speedtest IP is skipped (TG once) while the others go on.
+  failure_alert_after: 3
   focus_regions:
     - HK
     - TW
