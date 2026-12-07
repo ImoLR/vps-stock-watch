@@ -225,6 +225,13 @@ boil_autobuy:
   login_check_hours: 12
   # Through TCS SeedNet (dynamic IP, can be changed): boil-egress.service.
   proxy: socks5://127.0.0.1:1082
+  # Exit group (user, 2026-11-28): a challenge mid-buy goes on through the
+  # next backup (DataWave HK2 :1083, then BestVM HK 年付 :1084); only for
+  # buying, refreshes stay on TCS. Empty until their tunnels are set up and
+  # tested with the user's BOIL test account.
+  backup_exits: []
+  # 2026-11-28 (user): no hourly bursts; BOIL's TG post comes with the stock.
+  bursts: false
   # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links
   # are dropped); at 09:05 the clearance is renewed and the login checked,
   # then renewed every 20-27 min as usual. The 04:00 IP change falls inside.
@@ -365,8 +372,25 @@ providers:
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
     autobuy_trigger_dir: data/autobuy/boil_triggers
-    interval_seconds: 300
-    proxy: socks5://127.0.0.1:1082  # boil-egress.service (TCS SeedNet)
+    # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
+    # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
+    # A failed exit (tunnel down / timeout: retried after 10 min; 403 or
+    # challenge: 60 min) is replaced by the standby; TG on each failure and
+    # recovery. With one exit left the page is read every 5 min. Only when all
+    # three are down does `proxy` (TCS SeedNet, the buy line) poll, every 5 min.
+    # Tunnels: boil-probe-aws/-hkyr/-hkstd.service (ssh -D, key limited to
+    # cloud.boil.network:443, no code on those hosts).
+    interval_seconds: 150
+    probe_exits:
+      - {name: AWS HK, proxy: "socks5://127.0.0.1:1086"}
+      - {name: BestVM HK 年付, proxy: "socks5://127.0.0.1:1087"}
+    probe_standby:
+      - {name: BestVM HK 标准, proxy: "socks5://127.0.0.1:1088"}
+    probe_exit_gap_seconds: 290
+    probe_exit_retry_seconds: 600
+    probe_exit_block_seconds: 3600
+    proxy: socks5://127.0.0.1:1082  # boil-egress.service (TCS SeedNet): last resort only
+    last_resort_name: 抢购线路（台湾 SeedNet）
     alert_file: data/autobuy/boil_alert.json  # sale page opened / emptied -> TG pull window
     # 2026-11-11 (user): kept only to wake the BOIL buyer. The one alert left
     # is festive-offer opening or closing (the hidden-link heads-up); cards,
@@ -379,7 +403,7 @@ providers:
     # its IP at 04:00 anyway: no request from 00:05 to 09:05 Taiwan time (the
     # TG relay keeps notifying). Same window as boil_autobuy.
     quiet_hours: "00:05-09:05"
-    feed_every_rounds: 3
+    feed_every_rounds: 6  # 15 min at 2.5-min rounds
     probe_ahead: 2
     feed_start_pid: 528
     currency_id: 1

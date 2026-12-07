@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
@@ -50,6 +50,8 @@ class BaseProvider(ABC):
         # tunnel) for a site that blocks this host's own IP. Used by both
         # requests and the Playwright fallback; DNS resolves at the proxy.
         self.proxy = str(config.get("proxy") or "").strip()
+        # Set by the app: a provider's own Telegram notices (e.g. a failed exit).
+        self.notify: Optional[Callable[[str], None]] = None
         if self.proxy:
             remote_dns = self.proxy.replace("socks5://", "socks5h://", 1)
             self.session.proxies.update({"http": remote_dns, "https": remote_dns})

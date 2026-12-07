@@ -35,6 +35,25 @@ STATE_LABELS = {
 }
 
 
+CHECK_MARKS = {True: "✓", False: "✗", None: "没查成"}
+
+
+def ready_text(site: str, why: str, checks: List[Any], state: str) -> str:
+    """The TG line after a buyer starts or its quiet hours end: what was
+    checked (``(name, True/False/None)``) and what it does now. Only logins
+    and clearances are checked; nothing is ordered (user, 2026-11-29)."""
+    bad = [name for name, ok in checks if ok is not True]
+    head = ("⚠️ <b>%s 抢购：%s，但%s没通过</b>" % (site, why, "、".join(bad)) if bad
+            else "✅ <b>%s 抢购：%s，一切正常</b>" % (site, why) if checks
+            else "✅ <b>%s 抢购：%s</b>" % (site, why))
+    lines = [head]
+    if checks:
+        lines.append("　".join("%s %s" % (name, CHECK_MARKS[ok]) for name, ok in checks))
+    lines.append(html.escape(state))
+    lines.append("（只查登录，不下测试单）")
+    return "\n".join(lines)
+
+
 class Heartbeat:
     """Writes one buyer's status file; cheap enough to call on every poll."""
 

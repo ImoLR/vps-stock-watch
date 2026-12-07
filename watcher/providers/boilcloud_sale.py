@@ -19,6 +19,28 @@ LOG = logging.getLogger(__name__)
 FEED_PATH = "feeds/productsinfo.php"
 
 
+class ExitFault(FetchError):
+    """The exit failed (tunnel down, timeout, block page), not BOIL itself."""
+
+    def __init__(self, message: str, reason: str, status: Optional[int] = None, blocked: bool = False):
+        super().__init__(message, status, blocked)
+        self.reason = reason
+
+
+class ProbeExit:
+    def __init__(self, item: Dict[str, Any], role: str):
+        self.name = str(item["name"])
+        proxy = str(item["proxy"]).replace("socks5://", "socks5h://", 1)  # DNS at the exit
+        self.proxies = {"http": proxy, "https": proxy}
+        self.role = role  # "probe" (takes turns), "standby", "last" (the buy line)
+        self.last_used = float("-inf")
+        self.down_until = float("-inf")
+        self.down = False
+
+    def __repr__(self) -> str:
+        return "ProbeExit(%s)" % self.name
+
+
 class BoilcloudSaleProvider(BoilcloudProvider):
     """Watch BOILCLOUD's hidden holiday group and new PIDs (user, 2026-11-11).
 
@@ -52,6 +74,20 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         self._last_request: Optional[float] = None
         self._clock: Callable[[], float] = time.monotonic
         self._sleep: Callable[[float], None] = time.sleep
+        # Probe group (user, 2026-12-07): ``probe_exits`` take turns, one per
+        # round, so each IP polls every 2 rounds; a failed one is replaced by
+        # ``probe_standby``; only when every probe exit is down does ``proxy``
+        # (the buy line) poll. No direct requests from this host then.
+        self._exits = [ProbeExit(item, "probe") for item in config.get("probe_exits") or []]
+        self._standby = [ProbeExit(item, "standby") for item in config.get("probe_standby") or []]
+        self._last_resort: Optional[ProbeExit] = None
+        if self._exits and self.proxy:
+            self._last_resort = ProbeExit(
+                {"name": config.get("last_resort_name") or "抢购线路", "proxy": self.proxy}, "last"
+            )
+        self._slot = 0
+        self._exit: Optional[ProbeExit] = None  # the exit of the running round
+        self._last_products: Optional[List[Product]] = None
 
     def restore_state(self, provider_state: Dict[str, Any]) -> None:
         for item in (provider_state.get("products") or {}).values():
@@ -76,6 +112,104 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         return BaseProvider.should_notify(self, change)
 
     def fetch_products(self) -> List[Product]:
+        if not self._exits:
+            return self._fetch_round()
+        slot, self._slot = self._slot, self._slot + 1
+        tried: List[ProbeExit] = []
+        error: Optional[ExitFault] = None
+        while True:
+            chosen = self._pick_exit(slot, tried)
+            if chosen is None:
+                break
+            tried.append(chosen)
+            self._exit = chosen
+            chosen.last_used = self._clock()
+            try:
+                products = self._fetch_round()
+            except ExitFault as exc:
+                error = exc
+                self._exit_failed(chosen, exc)
+                continue
+            finally:
+                self._exit = None
+            self._exit_ok(chosen)
+            self._last_products = products
+            return products
+        if error is not None or self._last_products is None:
+            raise error or FetchError("no probe exit is free yet")
+        # Every live exit polled less than a gap ago (one is down): skip this
+        # round, so each IP still waits its gap; nothing changes meanwhile.
+        LOG.info("boilcloud_sale: no probe exit free this round; skipped")
+        self.last_scan_stats = {"requests": 0, "skipped": True}
+        return list(self._last_products)
+
+    # -- probe group exits ---------------------------------------------------
+
+    def _gap(self) -> float:
+        return float(self.config.get("probe_exit_gap_seconds", 290))
+
+    def _free(self, item: ProbeExit, now: float, tried: List[ProbeExit]) -> bool:
+        return item not in tried and now >= item.down_until and now - item.last_used >= self._gap()
+
+    def _pick_exit(self, slot: int, tried: List[ProbeExit]) -> Optional[ProbeExit]:
+        now = self._clock()
+        own = self._exits[slot % len(self._exits)]
+        others = [item for item in self._exits if item is not own]
+        for item in [own] + self._standby + others:
+            if self._free(item, now, tried):
+                return item
+        group = self._exits + self._standby
+        if self._last_resort and all(item.down for item in group):
+            if self._free(self._last_resort, now, tried):
+                return self._last_resort
+        return None
+
+    def _exit_failed(self, item: ProbeExit, exc: ExitFault) -> None:
+        LOG.warning("boilcloud_sale: exit %s failed: %s", item.name, exc)
+        block = bool(exc.blocked)
+        pause = float(self.config.get(
+            "probe_exit_block_seconds" if block else "probe_exit_retry_seconds", 3600 if block else 600
+        ))
+        item.down_until = self._clock() + pause
+        if item.down:
+            return  # already told; it failed its retry
+        item.down = True
+        if item.role == "last":
+            self._tell("🚨 <b>BOIL 探寻：抢购线路（%s）也不通</b>\n%s\n活动页暂时查不到，只能靠 BOIL 的 TG 频道。"
+                       % (item.name, exc.reason))
+            return
+        live = [other for other in self._exits + self._standby if not other.down]
+        if len(live) >= 2:
+            plan = "现在由%s轮班，照常每 %g 分钟查一次。" % (
+                "".join("「%s」" % other.name for other in live[:2]), self.interval / 60)
+        elif live:
+            plan = "暂时只剩「%s」，页面改成每 %d 分钟查一次。" % (live[0].name, round(self._gap() / 60))
+        elif self._last_resort:
+            plan = "探寻节点全部不通，临时改用%s每 %d 分钟查一次。" % (
+                self._last_resort.name, round(self._gap() / 60))
+        else:
+            plan = "探寻节点全部不通，活动页暂时查不到，只能靠 BOIL 的 TG 频道。"
+        self._tell("⚠️ <b>BOIL 探寻节点「%s」出问题</b>\n%s，%d 分钟后再试。\n%s"
+                   % (item.name, exc.reason, round(pause / 60), plan))
+
+    def _exit_ok(self, item: ProbeExit) -> None:
+        if not item.down:
+            return
+        item.down = False
+        item.down_until = float("-inf")
+        if item.role == "last":
+            return
+        self._tell("✅ <b>BOIL 探寻节点「%s」恢复了</b>，回到正常轮班。" % item.name)
+
+    def _tell(self, text: str) -> None:
+        LOG.info("boilcloud_sale: notify: %s", text.replace("\n", " | "))
+        if self.notify is not None:
+            try:
+                self.notify(text)
+            except Exception:
+                LOG.exception("boilcloud_sale: probe exit notice failed")
+
+    def _fetch_round(self) -> List[Product]:
         started = time.monotonic()
         self._scan_request_count = 0
         slugs = [str(value) for value in self.config.get("categories") or self.DEFAULT_CATEGORIES]
@@ -296,25 +430,34 @@ class BoilcloudSaleProvider(BoilcloudProvider):
                 self._sleep(wait)
         self._last_request = self._clock()
         self._scan_request_count += 1
-        try:
+        if self._exit is not None:
+            # Probe group: one exit per round; a failure moves the round to another exit.
             try:
-                response = self.session.get(url, params=params, timeout=self.timeout, allow_redirects=True)
-            except requests.ConnectionError as exc:
-                if not self.proxy:
-                    raise
-                # The tunnel is down: straight from this host (a block page never switches).
-                LOG.warning("boilcloud_sale: proxy failed (%s); direct", type(exc).__name__)
                 response = self.session.get(url, params=params, timeout=self.timeout, allow_redirects=True,
-                                            proxies={"http": None, "https": None})
-        except requests.RequestException as exc:
-            raise FetchError("request failed for %s (%s)" % (url, type(exc).__name__)) from None
+                                            proxies=self._exit.proxies)
+            except requests.RequestException as exc:
+                name = type(exc).__name__
+                raise ExitFault("request failed for %s (%s)" % (url, name), "连不上（%s）" % name) from None
+        else:
+            try:
+                try:
+                    response = self.session.get(url, params=params, timeout=self.timeout, allow_redirects=True)
+                except requests.ConnectionError as exc:
+                    if not self.proxy:
+                        raise
+                    # The tunnel is down: straight from this host (a block page never switches).
+                    LOG.warning("boilcloud_sale: proxy failed (%s); direct", type(exc).__name__)
+                    response = self.session.get(url, params=params, timeout=self.timeout, allow_redirects=True,
+                                                proxies={"http": None, "https": None})
+            except requests.RequestException as exc:
+                raise FetchError("request failed for %s (%s)" % (url, type(exc).__name__)) from None
         text = response.text
         if response.status_code in (403, 429) or is_challenge_page(text):
-            raise FetchError(
-                "HTTP %s for %s (challenge/block page)" % (response.status_code, url),
-                response.status_code,
-                True,
-            )
+            message = "HTTP %s for %s (challenge/block page)" % (response.status_code, url)
+            if self._exit is not None:
+                raise ExitFault(message, "被 BOIL/Cloudflare 拦了（HTTP %s）" % response.status_code,
+                                response.status_code, True)
+            raise FetchError(message, response.status_code, True)
         return response.status_code, response.url, text
 
 

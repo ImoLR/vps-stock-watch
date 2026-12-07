@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
+import requests
+
 from watcher.diff import compare_products
 from watcher.fac_trigger import take_triggers
 from watcher.models import Change, ChangeType
@@ -204,6 +206,98 @@ class BoilcloudSaleProviderTest(unittest.TestCase):
         ):
             item.fetch_products()
         self.assertEqual(waits, [5.0, 5.0])
+
+
+class ProbeGroupTest(unittest.TestCase):
+    """Exits take turns; a failed one is replaced (user, 2026-12-07)."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.sent = []
+        self.item = provider(
+            feed_every_rounds=100,
+            interval_seconds=150,
+            proxy="socks5://127.0.0.1:1082",
+            last_resort_name="抢购线路",
+            probe_exits=[{"name": "A", "proxy": "socks5://127.0.0.1:1086"},
+                         {"name": "B", "proxy": "socks5://127.0.0.1:1087"}],
+            probe_standby=[{"name": "S", "proxy": "socks5://127.0.0.1:1088"}],
+        )
+        self.item._clock = lambda: self.now
+        self.item._rounds = 1  # no feed probe in these rounds
+        self.item.notify = self.sent.append
+        self.broken = set()   # exit ports whose tunnel is down
+        self.blocked = set()  # exit ports that get a 403
+        self.used = []
+
+    def get(self, url, params=None, timeout=None, allow_redirects=True, proxies=None):
+        port = proxies["https"].rsplit(":", 1)[1]
+        self.used.append(port)
+        if port in self.broken:
+            raise requests.ConnectionError("refused")
+        if port in self.blocked:
+            return response(403, "Attention Required! | Cloudflare")
+        return response(200, empty_page())
+
+    def round(self):
+        with patch.object(self.item.session, "get", side_effect=self.get):
+            products = self.item.fetch_products()
+        self.now += 150
+        return products
+
+    def ports(self, rounds):
+        self.used = []
+        for _ in range(rounds):
+            self.round()
+        return self.used
+
+    def test_two_exits_take_turns(self):
+        self.assertEqual(self.ports(4), ["1086", "1087", "1086", "1087"])
+        self.assertEqual(self.sent, [])
+
+    def test_standby_takes_the_failed_exit_slot_and_it_comes_back(self):
+        self.round()  # A
+        self.broken.add("1086")
+        self.assertEqual(self.ports(4), ["1087", "1086", "1088", "1087", "1088"])
+        self.assertIn("「A」出问题", self.sent[0])
+        self.assertIn("连不上", self.sent[0])
+        self.assertIn("「B」「S」轮班", self.sent[0])
+        self.assertEqual(len(self.sent), 1)
+        # 10 min later A is retried in its slot; it works again.
+        self.broken.clear()
+        self.now += 300
+        self.assertEqual(self.ports(2), ["1087", "1086"])
+        self.assertIn("「A」恢复了", self.sent[-1])
+        self.assertEqual(self.ports(2), ["1087", "1086"])
+
+    def test_one_exit_left_polls_every_other_round(self):
+        self.blocked.update({"1086", "1088"})
+        self.round()  # A blocked -> S blocked -> B (gap free at start)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("HTTP 403", self.sent[0])
+        self.assertIn("60 分钟", self.sent[0])
+        self.assertIn("只剩「B」", self.sent[1])
+        # B polled < 5 min ago and nothing else is up: the round is skipped.
+        self.assertEqual(self.ports(1), [])
+        self.assertTrue(self.item.last_scan_stats.get("skipped"))
+        self.assertEqual(self.ports(3), ["1087", "1087"])
+
+    def test_buy_line_only_when_all_three_are_down(self):
+        self.broken.update({"1086", "1087", "1088"})
+        products = self.round()
+        self.assertEqual(self.used, ["1086", "1088", "1087", "1082"])
+        self.assertEqual(products[0].product_id, "category:%s" % SLUG)
+        self.assertIn("全部不通", self.sent[-1])
+        self.assertIn("抢购线路", self.sent[-1])
+        # Next round: everything still resting, the buy line waits its 5 min.
+        self.assertEqual(self.ports(1), [])
+        self.assertEqual(self.ports(1), ["1082"])
+
+    def test_boil_error_is_not_blamed_on_the_exit(self):
+        with patch.object(self.item.session, "get", return_value=response(500, "oops")):
+            with self.assertRaises(FetchError):
+                self.item.fetch_products()
+        self.assertEqual(self.sent, [])
 
 
 class BoilTelegramRelayTest(unittest.TestCase):

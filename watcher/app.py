@@ -103,6 +103,10 @@ class WatcherApp:
                     "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required; use --no-notify for local checks"
                 )
             self.telegram = TelegramClient(credentials["token"], credentials["chat_id"])
+        for provider in self.providers:
+            provider.notify = (
+                lambda message, name=provider.name: self._send_text(message, "provider=%s notice" % name)
+            )
         self.default_interval = int(config["poll_interval_seconds"])
         self.suspicious_keywords = config.get(
             "suspicious_keywords", ["test", "beta", "internal", "do not buy", "测试"]

@@ -116,8 +116,29 @@ class BuyerQuietHoursTest(unittest.TestCase):
             with patch.object(ba, "in_quiet_hours", return_value=False):
                 self.assertFalse(buyer.quiet_step())
                 self.assertFalse(buyer.quiet_step())
-            buyer.refresh_clearance.assert_called_once_with()
+            buyer.refresh_clearance.assert_called_once_with(buyer.main_exit)
             buyer.check_login.assert_called_once_with()
+            # Not quiet any more: the background keeper may renew again.
+            self.assertFalse(buyer.quiet)
+            # Told once on TG; nothing ordered (user, 2026-11-29).
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("夜间暂停结束，一切正常", buyer.sent[0])
+            self.assertIn("待命", buyer.sent[0])
+            self.assertIn("不下测试单", buyer.sent[0])
+
+    def test_failed_login_after_the_quiet_hours_is_told(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.buyer(tmp, FakeSite())
+            buyer.cfg["quiet_hours"] = "00:05-09:05"
+            buyer.refresh_clearance = mock.Mock(return_value=False)
+            buyer.check_login = mock.Mock(side_effect=ba.ChallengeError("challenged"))
+            with patch.object(ba, "in_quiet_hours", return_value=True):
+                buyer.quiet_step()
+            with patch.object(ba, "in_quiet_hours", return_value=False):
+                buyer.quiet_step()
+            self.assertIn("⚠️", buyer.sent[-1])
+            self.assertIn("Cloudflare 通行证、登录没通过", buyer.sent[-1])
+            self.assertIn("登录 没查成", buyer.sent[-1])
 
     def test_no_quiet_hours_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +175,54 @@ class FacQuietHoursTest(unittest.TestCase):
             buyer.last_login_check = fa.time.monotonic()  # (checked just before midnight)
             with patch.object(fa, "in_quiet_hours", return_value=False):
                 self.assertTrue(buyer.login_due(every))  # once as the window ends
+            self.assertEqual(buyer.ready_why, "夜间暂停结束")  # and that check is told on TG
+
+    def fac_buyer(self, tmp):
+        from watcher import fac_autobuy as fa
+
+        args = argparse.Namespace(no_notify=True, chrome="chromium")
+        config = {"fac_autobuy": {
+            "quiet_hours": "00:05-09:05",
+            "marker_file": str(Path(tmp) / "done.json"),
+            "account_file": str(Path(tmp) / "none.env"),
+            "trigger_dir": str(Path(tmp) / "triggers"),
+            "profile_dir": str(Path(tmp) / "profile"),
+        }}
+        with patch.object(fa, "STATUS_DIR", str(Path(tmp) / "status")), \
+                patch.object(fa, "telegram_credentials", return_value={"token": None, "chat_id": None}):
+            buyer = fa.FacAutoBuyer(config, args)
+        buyer.sent = []
+        buyer.notify = buyer.sent.append
+        buyer.chrome = mock.Mock(running=False)
+        return buyer
+
+    def run_once(self, buyer, quiet):
+        from watcher import fac_autobuy as fa
+
+        def stop(seconds):
+            buyer.stopping = True
+        with patch.object(fa, "in_quiet_hours", return_value=quiet), patch.object(fa.time, "sleep", side_effect=stop):
+            buyer.run()
+
+    def test_start_is_told_after_the_first_login_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.fac_buyer(tmp)
+            buyer.check_login = mock.Mock(return_value=True)
+            self.run_once(buyer, quiet=False)
+            buyer.check_login.assert_called_once_with()
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("FAC 抢购：已启动，一切正常", buyer.sent[0])
+            self.assertIn("登录 ✓", buyer.sent[0])
+
+    def test_start_in_the_quiet_hours_is_told_without_a_login_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.fac_buyer(tmp)
+            buyer.check_login = mock.Mock(return_value=False)
+            self.run_once(buyer, quiet=True)
+            buyer.check_login.assert_not_called()
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("夜间暂停中", buyer.sent[0])
+            self.assertIsNone(buyer.ready_why)
 
 
 if __name__ == "__main__":

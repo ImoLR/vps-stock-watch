@@ -130,12 +130,21 @@ BOIL 的节日款以往都在 TG 频道发链接：隐藏分组 `festive-offer` 
 
 **2026-11-11 起静音**（用户：有抢购程序就够了）：照常运行，只为唤醒抢购程序；`notify_only_events: [sale_category]` 只留活动分类开放/关闭这一条推送（隐藏链接的提前提醒），商品卡的库存、价格、新品等变化都不再推送，由抢购程序自己报告。
 
-1. `boilcloud_sale` Provider 每 300 秒请求一次 `https://cloud.boil.network/store/festive-offer`。
+1. `boilcloud_sale` Provider 每 150 秒（2026-12-07 起，原来 300 秒）请求一次 `https://cloud.boil.network/store/festive-offer`。
+   - **探寻组**（2026-12-07 起，用户定）：不走抢购线路。`probe_exits` 两个出口（AWS HK :1086、BestVM HK 年付 :1087）
+     轮流各查一轮，所以页面每 2.5 分钟查一次，每个 IP 还是 5 分钟一次（`probe_exit_gap_seconds: 290`）。出口失败
+     （隧道断、超时：10 分钟后再试；403/Cloudflare 验证：60 分钟）就由 `probe_standby`（BestVM HK 标准 :1088）
+     顶上，坏了、恢复了都发 TG。只剩一个出口时改成 5 分钟一次（跳过的那轮不发请求，沿用上一轮结果）；三台都不通才用
+     `proxy`（TCS SeedNet 抢购线路）每 5 分钟查一次，这时不再从本机直连。BOIL 自己报错（5xx 等）不算出口的错。
+     隧道是 newbox104 上的 `boil-probe-aws` / `boil-probe-hkyr` / `boil-probe-hkstd.service`（ssh -D，key
+     `id_ed25519_boil_probe` 在对方 authorized_keys 里限定只能转发到 `cloud.boil.network:443`，三台上不放程序；
+     三台的 fail2ban `ignoreip` 加了 newbox104，那边是 aggressive + 永久封，`ssh-keyscan` 一下就会被封）。
+     活动页不需要登录，也不经过 Cloudflare 验证（验证只挂在 cart.php 上），纯 HTTP 就能读。
    - 分组本身记成伪商品 `category:festive-offer`：空分组（“不包含任何可見的產品”）为未开放，
      出现商品卡时推送“活动分类已开放”，并写明该分组是否已出现在商城侧栏菜单里（出现才算公开）。
    - 分组里的每张商品卡（真实 PID、价格、付款周期、`N 可用` 库存）都当商品监控；补货、售罄、
      库存、价格全部通知，不套用旧 Provider 的 SeedNet/年付过滤。
-   - 每 3 轮（15 分钟）用公开的 `feeds/productsinfo.php` 探测最高 PID 之上的 2 个 PID（起点
+   - 每 6 轮（15 分钟；轮距 300 秒时是每 3 轮）用公开的 `feeds/productsinfo.php` 探测最高 PID 之上的 2 个 PID（起点
      `feed_start_pid: 528`）；新 PID 记成 `pid:<N>`，读一次 4 个付款周期价格，按“隐藏新品”推送一次。
    - （2026-11-11 至 11-24）每 2 轮还读 3 个公开台湾分组，只保留 SeedNet 卡（`watch_groups`）。2026-11-24
      用户确认活动款一定在活动页，已从配置里去掉，代码保留。
@@ -441,7 +450,7 @@ Provider（`type: highend`），2026-11-06 用户定的规则：
 - 目录通过 `restore_state` 从 state.json 恢复（含 `high_water_pid`）。基线后第一次补上价格不推，
   已经查过但没价格的商品（未开卖的活动款）开价时会推。
 
-**备用方案（`rp` 路由被堵时）**：开发机 `/root/hen-stealth` 有 Camoufox（反检测 Firefox，
+**备用方案（`rp` 路由被堵时）**：newbox104 `/root/hen-stealth`（2026-11-28 从开发机搬来）有 Camoufox（反检测 Firefox，
 `TMPDIR`/`HOME` 指到该目录）。出口走 `ssh -D` 到妙妙屋 5 号机（HiNet 家宽），点一次 Turnstile
 通过率约 2/3。通过后的 `cf_clearance` 有效期 1 年，但绑定 IP 和 UA，5 号机是动态 IP。
 生产机是 Debian 11，跑不了 Camoufox。
@@ -775,6 +784,10 @@ TELEGRAM_CHAT_ID=123456789
 **所有抢购程序通用的规矩和经验见 [docs/autobuy-lessons.md](docs/autobuy-lessons.md)**（只买已公开的链接、公开后等 3–5 秒、测试只用公开正价商品等），写新程序或重新开抢前先读。
 过 Cloudflare 和保持登录有两种做法：FAC 全程用浏览器（Turnstile 挂在登录、结账上），BOIL 用浏览器拿 `cf_clearance`、下单走纯 HTTP（验证挂在整页上）。怎么选、各自的前提见那份文档 §4a；夜间暂停（`quiet_hours`，台湾时间 00:05–09:05）见 §4b。
 
+**状态通知（2026-11-29 起，用户）**：BOIL / FAC 抢购程序每次启动、以及每天夜间暂停结束（09:05）查完登录后，发一条 TG：
+「✅ 已启动/夜间暂停结束，一切正常」或「⚠️ …没通过」，列出查了什么（BOIL：Cloudflare 通行证 + 登录；FAC：登录）和现在在做什么。
+启动时正好在夜间暂停里就先报一句「夜间暂停中」，09:05 再报结果。只查登录，**启动后从不下测试单、也不取消订单**（测试单只在手动跑 `--dry-run-url` / `--test-url` 时才有）。
+
 两个抢购程序都只为一次活动写的，抢完后服务和账号凭据都已清理，代码保留下来供下次复用。
 
 **重新开抢**：账号写进 `data/<站点>_account.env`（`chmod 600`；NexKr 用
@@ -919,7 +932,7 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
 - 出口：抢购程序和 `boilcloud_sale` 都走 `proxy: socks5://127.0.0.1:1082` = `boil-egress.service`（ssh -D 到 TCS SeedNet
   `tcsseednet.imgamer.top`，动态 IP，被拉黑可以换 IP；那边的 key 限定只能转发到 `cloud.boil.network:443`，不能登录）。
   隧道断了（连不上代理、请求还没发出去）就改从 AWS 直连 10 分钟（`direct_fallback_minutes`），并发一次 TG。
-  结账 POST 如果中途断开，不重发（可能已经到了 BOIL，交给结账自己的账单检查）。监控也是隧道不通就直连重试一次。
+  结账 POST 如果中途断开，不重发（可能已经到了 BOIL，交给结账自己的账单检查）。监控（2026-12-07 起）改走探寻组，见上面 `boilcloud_sale` 一节。
 - 纯 HTTP（requests），不开浏览器：WHMCS 登录页没有验证码（`recaptchaSiteKey` 为空）。登录状态
   存在 `data/boil_cookies.json`，账号在 `data/boil_account.env`（`BOIL_EMAIL`/`BOIL_PASSWORD`），都是 0600、
   不进 git；空闲时每 12 小时检查一次登录。
@@ -935,8 +948,19 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   通过后拿到的 `cf_clearance`，配上同一个浏览器标识（UA）、同一个出口 IP，纯 HTTP 也能进。所以：
   - 下单仍是纯 HTTP（快，省内存）。请求遇到验证页时，开一次普通 Chromium（照 FAC 的做法：先单独启动，Playwright 再连上去，
     不用 Playwright 直接启动），资料目录 `data/boil_profile`，CDP 端口 9294。它只让 BOIL 和 `challenges.cloudflare.com`
-    走隧道（PAC），打开购物车页，等验证通过，把 `cf_clearance` 和 UA 交给两条线，存到 `data/boil_clearance.json`，然后关掉，
-    再把原请求重发一次。还是验证页就按被拦处理。
+    走隧道（PAC），打开购物车页，等验证通过，把 `cf_clearance` 和 UA 交给两条线，存到 `data/boil_clearance.json`，然后关掉。
+  - **2026-11-28 起（用户）**：续通行证改在后台线程里做（`keep_clearances`，同一时间只开一个 Chromium），下单不用等浏览器。
+    「被要求验证」不再按被拦处理（真被拦，也就是 403 但没有 `cf-mitigated: challenge`，照旧停 60 分钟、不换 IP）：
+    - 没在盯链接时：记下主出口要续，后台按 2 → 5 → 10 → 30 分钟的间隔重试（`clearance_backoff_minutes`），连续 3 次失败发一条 TG。
+    - 抢购途中（有武装的链接）：被挡的这一步（GET 或 POST，包括最后的结账提交）换到下一个通行证还新的备用出口重发。
+      验证页是 Cloudflare 回的，BOIL 根本没收到，所以重发不会下两单。备用都不行，就回主出口等：后台每 3 秒重新验证一次，
+      不停，最多等 10 分钟（`challenge_wait_minutes`），同时 TG 发链接让你可以手动买。超时就这一轮放弃，链接保持武装。
+    - 每次验证的等待上限（2026-11-29 起，用户）：有武装的链接时 11 秒（`urgent_clearance_timeout_seconds`），没过就关掉、3 秒后重开；
+      平时 60 秒（`clearance_timeout_seconds`）。实测 49 次通过都在 5–10 秒（有一次 17 秒），卡住的等满 60 秒也没过。
+    - 抢购组（`backup_exits`，用户 2026-11-28）：主出口 TCS SeedNet → DataWave HK2 → BestVM HK 年付。备用只给登录线下单用，
+      刷新永远只走主出口；只在警戒窗口或盯链接时提前续好各自的通行证（`data/boil_clearance_<名字>.json`）。
+      BOIL 的登录不绑 IP（11-27 从 AWS 换到 TCS 没掉线），所以同一份登录可以换出口。每次下单先走主出口，主出口的通行证不新了才从备用开始。
+      `--check-exits` 不登录逐个检查出口；`--dry-run-url … --exit 名字` 从指定出口跑 dry run。
   - 保鲜：空闲时每 30 分钟（`clearance_check_minutes`）打开一次购物车页，准备下单前超过 5 分钟没看也会看一次，
     这样下单时不用等浏览器。日志「cart page ok; clearance N min old」记下通行证的年龄，用来实测 BOIL 的通行证能用多久。
   - 隧道的 key 也放行了 `challenges.cloudflare.com:443`（验证要用）。服务改成在 `xvfb-run` 下运行，MemoryMax 700M
@@ -949,7 +973,10 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   - 限制：同一种信号一小时内只开一次；每天最多拉 600 次（`pull_daily_cap`）；遇到 FloodWait 就停拉 30 分钟以上，只靠推送。
     平时完全不拉。拉到的帖子和推送来的走同一套处理（按内容去重，不会处理两次）。
   - 窗口期间抢购程序每 0.2 秒看一次触发文件（平时 1 秒）。
-- 整点冲刺（用户 2026-11-26）：BOIL 整点放货（黑五盲盒：0 库存的卡先挂在公开的 festive-offer，
+- **TG 发活动页链接（2026-11-28 起，用户）**：频道或官方账号发的是活动页链接、页面上符合目标的卡还没货，
+  也和商品链接一样每 1 秒看一次（不登录），最多 60 秒，之后照常（前 10 分钟每 20 秒、再之后每 5 分钟），不解除武装。
+  已经在盯的链接又被新帖子提到时马上看一次，不等下一轮。
+- 整点冲刺（用户 2026-11-26；**2026-11-28 起关闭**，`bursts: false`：BOIL 的 TG 帖子和库存同时到甚至更早，以 TG 为准）：BOIL 整点放货（黑五盲盒：0 库存的卡先挂在公开的 festive-offer，
   0:00 JST 放货，1 分钟卖完）。公开的活动分组里出现**符合目标**但还没货的卡时，发一次 TG，然后在台湾时间
   8–23 点每个整点前 30 秒到后 60 秒，每 3 秒看一次这个分组，有货马上下单；冲刺开始时先确认登录、清空购物车、
   预读最新账单号（结账前不用再读）。从第一次看到这张卡起最多盯 36 小时。不符合目标的卡（比如盲盒）不会触发。

@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
 
-from .autobuy_status import Control, Heartbeat, Switch
+from .autobuy_status import Control, Heartbeat, Switch, ready_text
 from .config import load_config, telegram_credentials
 from .fac_trigger import DEFAULT_DIR as TRIGGER_DIR
 from .fac_trigger import take_triggers
@@ -477,6 +477,8 @@ class FacAutoBuyer:
         self.last_login_check = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
         self.quiet = False
+        # Set after a start or the quiet hours: the next login check is told on TG.
+        self.ready_why: Optional[str] = None
         self.stopping = False
         self.heartbeat = Heartbeat(
             STATUS_DIR,
@@ -557,14 +559,40 @@ class FacAutoBuyer:
         return ok
 
     def wait_turnstile(self, seconds: int = 45) -> bool:
-        for _ in range(seconds):
+        for waited in range(seconds):
             token = self.page.evaluate(
                 '() => (document.querySelector("[name=cf-turnstile-response]") || {}).value || ""'
             )
             if token:
                 return True
+            # Since 2026-12 the widget may stop at "Verify you are human"
+            # instead of passing by itself; a mouse click on the box passes it.
+            if waited in (6, 25):
+                self.click_turnstile()
             time.sleep(1)
         return False
+
+    def click_turnstile(self) -> None:
+        box = None
+        for frame in self.page.frames:
+            if "challenges.cloudflare.com" in frame.url:
+                try:
+                    box = frame.frame_element().bounding_box()
+                except Exception:
+                    box = None
+                if box:
+                    break
+        if not box:
+            return
+        x, y = box["x"] + 22, box["y"] + box["height"] / 2
+        LOG.info("clicking the Turnstile checkbox")
+        try:
+            self.page.mouse.move(x - 120, y - 60)
+            self.page.mouse.move(x, y, steps=12)
+            time.sleep(0.3)
+            self.page.mouse.click(x, y)
+        except Exception:
+            LOG.exception("Turnstile click failed")
 
     def remember_expiry(self) -> Optional[float]:
         """Epoch expiry of the "remember me" cookie, None if there is none."""
@@ -602,9 +630,11 @@ class FacAutoBuyer:
             return True
         self.notify(
             "⚠️ <b>FAC 抢购：「记住我」%.0f 小时后到期，主动重新登录没成功</b>\n"
-            "下次查登录（6 小时后）会再试；到期前一直不行就请找 Claude 用远程浏览器登录。" % (left / 3600)
+            "旧的登录还有效，现在照常能下单。下次查登录（6 小时后）会再试；"
+            "到期前一直不行就请找 Claude 用远程浏览器登录。" % (left / 3600)
         )
-        return False
+        # The old cookies are back and still valid: the account is logged in.
+        return True
 
     def check_login(self) -> bool:
         self.goto(urljoin(self.base_url, "account"))
@@ -1112,6 +1142,7 @@ class FacAutoBuyer:
             else:
                 LOG.info("quiet hours over: checking the login")
                 self.last_login_check = float("-inf")
+                self.ready_why = "夜间暂停结束"
         return not quiet and time.monotonic() - self.last_login_check >= every
 
     def run(self) -> int:
@@ -1120,6 +1151,14 @@ class FacAutoBuyer:
         self.switch.startup(self.marker_result())
         self.beat(state="watching", detail=self.idle_detail())
         login_every = float(self.cfg["login_check_hours"]) * 3600
+        if self.switch.control.paused():
+            self.notify(ready_text("FAC", "已启动", [], "已暂停：%s" % (
+                self.switch.control.read().get("reason") or "在 Telegram 手动停止")))
+        elif in_quiet_hours(self.cfg["quiet_hours"]):
+            self.notify(ready_text("FAC", "已启动", [], "夜间暂停中（台湾时间 %s）：不查登录，TG 照常叫醒；"
+                                                      "结束时查登录后再报一次" % self.cfg["quiet_hours"]))
+        else:
+            self.ready_why = "已启动"
         try:
             while not self.stopping:
                 if self.switch.hold():
@@ -1138,13 +1177,17 @@ class FacAutoBuyer:
                         continue
                 elif self.login_due(login_every):
                     self.last_login_check = time.monotonic()
+                    login = None
                     try:
                         self.chrome.start()
-                        self.check_login()
+                        login = self.check_login()
                     except Exception:
                         LOG.exception("login check failed")
                     finally:
                         self.chrome.stop()
+                    if self.ready_why:
+                        self.notify(ready_text("FAC", self.ready_why, [("登录", login)], self.idle_detail()))
+                        self.ready_why = None
                 if not self.armed and self.chrome.running:
                     self.chrome.stop()
                 self.beat(state="watching", detail=self.idle_detail())

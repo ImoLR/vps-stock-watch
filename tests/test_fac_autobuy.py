@@ -229,7 +229,8 @@ class ReloginTest(unittest.TestCase):
     def test_failed_login_restores_the_old_cookies(self):
         buyer, context, now = self.buyer(37, False)
         with patch("watcher.fac_autobuy.time.time", return_value=now):
-            self.assertFalse(buyer.check_login())
+            # The old login still holds, so the account counts as logged in.
+            self.assertTrue(buyer.check_login())
         self.assertEqual(len(context.jar), 3)
         self.assertEqual(buyer.remember_expiry(), now + 37 * 3600)
         self.assertIn("没成功", buyer.sent[0])

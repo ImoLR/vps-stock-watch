@@ -705,32 +705,216 @@ class BuyerTest(unittest.TestCase):
                 buyer.request("POST", "cart.php?a=checkout", data={})
             self.assertEqual(buyer.session.request.call_count, 1)
 
-    def test_cloudflare_challenge_renews_the_clearance_and_retries(self):
+    def exits_buyer(self, tmp, site, fresh=("main", "dw", "bv")):
+        """A buyer with a main exit and two backups; ``fresh`` exits hold a good clearance."""
+        buyer = self.buyer(tmp, site)
+        main = buyer.main_exit
+        main.proxy = "socks5://127.0.0.1:1082"
+        buyer.exits = [main, ba.Exit("dw", "socks5://127.0.0.1:1083", Path(tmp) / "c_dw.json"),
+                       ba.Exit("bv", "socks5://127.0.0.1:1084", Path(tmp) / "c_bv.json")]
+        for exit_ in buyer.exits:
+            if exit_.name in fresh:
+                exit_.ua, exit_.cookie, exit_.at = "UA-" + exit_.name, {"value": "clr-" + exit_.name}, time.time()
+        buyer._dress(buyer.public_session, main)
+        buyer.use_exit(main)
+        return buyer
+
+    @staticmethod
+    def challenge(url="cart.php?a=view"):
+        return resp("<title>Just a moment...</title>", BASE + url, status=403, headers={"cf-mitigated": "challenge"})
+
+    def test_idle_challenge_is_not_a_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            buyer.session.request = mock.Mock(return_value=self.challenge())
+            with self.assertRaises(ba.ChallengeError):
+                buyer.check_cart()
+            self.assertTrue(buyer.main_exit.stale)
+            self.assertEqual(buyer.blocked_until, float("-inf"))
+            self.assertEqual(buyer.session.request.call_count, 1)  # no exit switch while idle
+            self.assertIs(buyer.due_renewal(), buyer.main_exit)  # the keeper renews it
+
+    def test_challenge_mid_buy_goes_on_through_the_next_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             site = FakeSite()
-            buyer = self.buyer(tmp, site)
-            challenge = resp("<title>Just a moment...</title>", BASE + "cart.php?a=view", status=403,
-                             headers={"cf-mitigated": "challenge"})
-            answers = [challenge, resp(cart_view(0), BASE + "cart.php?a=view")]
-            buyer.session.request = mock.Mock(side_effect=lambda *a, **k: answers.pop(0))
+            buyer = self.exits_buyer(tmp, site)
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            seen = []
 
-            def renew():
-                buyer._apply_clearance("Mozilla/5.0 Chrome/148", {"value": "clr", "domain": ".cloud.boil.network"})
+            def request(method, url, **kwargs):
+                seen.append((method, url, buyer.session.proxies.get("https"), buyer.session.cookies.get("cf_clearance")))
+                if buyer.exit.name in ("main", "dw") and "a=confproduct" in url:
+                    return self.challenge("cart.php?a=confproduct")
+                return site.request(method, url, **kwargs)
+
+            buyer.session.request = mock.Mock(side_effect=request)
+            self.assertEqual(buyer.order("540"), ba.OrderResult.BOUGHT)
+            confs = [item for item in seen if "a=confproduct" in item[1] and item[0] == "POST"]
+            # The POST went out three times: main, backup 1 (both challenged), backup 2.
+            self.assertEqual([c[2] for c in confs], ["socks5h://127.0.0.1:1082", "socks5h://127.0.0.1:1083",
+                                                     "socks5h://127.0.0.1:1084"])
+            self.assertEqual([c[3] for c in confs], ["clr-main", "clr-dw", "clr-bv"])
+            self.assertEqual(buyer.session.headers["User-Agent"], "UA-bv")
+            self.assertEqual(site.configured, ["annually"])  # BOIL saw it once
+            self.assertTrue(buyer.main_exit.stale and buyer.exits[1].stale)
+            # The next buy starts on the first good exit.
+            buyer.pick_exit()
+            self.assertEqual(buyer.exit.name, "bv")
+
+    def test_challenged_checkout_is_sent_again_through_the_next_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.exits_buyer(tmp, site)
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            exits = []
+
+            def post(url, **kwargs):
+                exits.append(buyer.exit.name)
+                if buyer.exit.main:
+                    return self.challenge("cart.php?a=checkout")
+                return site.post_checkout(url, **kwargs)
+
+            buyer.session.post = mock.Mock(side_effect=post)
+            self.assertEqual(buyer.order("540"), ba.OrderResult.BOUGHT)
+            self.assertEqual(exits, ["main", "dw"])
+            self.assertEqual(site.invoices, [70, 71])  # one order
+
+    def test_every_exit_challenged_waits_for_the_main_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.exits_buyer(tmp, site, fresh=("main",))  # backups not warm
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            answers = [self.challenge()]
+            buyer.session.request = mock.Mock(
+                side_effect=lambda m, u, **k: answers.pop(0) if answers else site.request(m, u, **k))
+            tries = []
+
+            def renew(exit_=None):
+                tries.append(exit_.name)
+                if len(tries) < 3:
+                    return False  # nonstop: tried again a few seconds later
+                exit_.cookie, exit_.at, exit_.stale = {"value": "clr-new"}, time.time(), False
+                buyer._dress(buyer.session, exit_)
                 return True
 
-            with patch.object(buyer, "refresh_clearance", side_effect=renew) as refresh:
+            buyer.cfg["urgent_retry_seconds"] = 0.01
+            with patch.object(buyer, "refresh_clearance", side_effect=renew):
                 buyer.check_cart()
-            refresh.assert_called_once()
-            self.assertEqual(buyer.session.request.call_count, 2)
-            self.assertFalse(buyer.cart_dirty)
-            for session in (buyer.session, buyer.public_session):
-                self.assertEqual(session.headers["User-Agent"], "Mozilla/5.0 Chrome/148")
-                self.assertEqual(session.cookies.get("cf_clearance"), "clr")
-            # Chromium could not pass it either: a block.
-            buyer.session.request = mock.Mock(return_value=challenge)
+            self.assertEqual(tries, ["main", "main", "main"])
+            self.assertEqual(buyer.session.cookies.get("cf_clearance"), "clr-new")
+            self.assertIn("都要过 Cloudflare 验证", buyer.sent[0])
+            self.assertIn("store/festive-offer", buyer.sent[0])
+
+    def test_endless_challenges_are_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            buyer.session.request = mock.Mock(return_value=self.challenge())
+
+            def renew(exit_=None):  # Chromium passes every time ...
+                exit_.at, exit_.stale = time.time(), False
+                return True
+
+            buyer.cfg["urgent_retry_seconds"] = 0
+            with patch.object(buyer, "refresh_clearance", side_effect=renew):
+                with self.assertRaises(ba.ChallengeError):  # ... but HTTP never does
+                    buyer.request("GET", "cart.php?a=view")
+            self.assertEqual(buyer.session.request.call_count, 2 * 3 + 3)
+
+    def test_wait_for_the_main_exit_gives_up_and_keeps_the_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.exits_buyer(tmp, site, fresh=())
+            link = BASE + "store/festive-offer/product-540"
+            buyer.arm([link], "tg-channel", True, text="SeedNet 年付")
+            buyer.last_login_check = 1e18
+            buyer.session.request = mock.Mock(return_value=self.challenge())
+            buyer.cfg["challenge_wait_minutes"] = 0.001
             with patch.object(buyer, "refresh_clearance", return_value=False):
-                with self.assertRaises(ba.BlockedError):
-                    buyer.check_cart()
+                self.assertFalse(buyer.poll_armed())
+            self.assertIn(link, buyer.armed)
+            self.assertEqual(buyer.blocked_until, float("-inf"))
+
+    def test_backup_tunnel_down_goes_to_the_next_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.exits_buyer(tmp, site)
+            buyer.use_exit(buyer.exits[1])
+            refused = ba.requests.ConnectionError(SimpleNamespace(reason=ba.NewConnectionError(None, "refused")))
+
+            def request(method, url, **kwargs):
+                if buyer.exit.name == "dw":
+                    raise refused
+                return site.request(method, url, **kwargs)
+
+            buyer.session.request = mock.Mock(side_effect=request)
+            self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
+            self.assertEqual(buyer.exit.name, "bv")
+            self.assertFalse(buyer.exit_ok(buyer.exits[1]))
+            self.assertEqual(buyer.direct_until, float("-inf"))  # the main route is untouched
+
+    def test_renewal_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            main, dw, bv = buyer.exits
+            for exit_ in buyer.exits:
+                exit_.at = time.time() - 25 * 60
+            self.assertIsNone(buyer.due_renewal())  # 25 min: fine normally; backups only near a sale
+            buyer.near_sale = True
+            self.assertIs(buyer.due_renewal(), main)
+            main.at = time.time()
+            self.assertIs(buyer.due_renewal(), dw)
+            buyer.quiet = True
+            self.assertIsNone(buyer.due_renewal())
+            buyer.quiet = False
+            # Failures back off 2, 5, 10, 30 min; TG after the third in a row.
+            with patch.object(buyer, "refresh_clearance", return_value=False):
+                for minutes in (2, 5, 10, 30, 30):
+                    dw.next_try = float("-inf")
+                    buyer.renew(dw)
+                    self.assertAlmostEqual(dw.next_try - time.monotonic(), minutes * 60, delta=2)
+            self.assertEqual(sum("连续 3 次过不了" in text for text in buyer.sent), 1)
+            # The main exit challenged while links are armed: again in seconds.
+            main.stale = True
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            with patch.object(buyer, "refresh_clearance", return_value=False):
+                buyer.renew(main)
+            self.assertAlmostEqual(main.next_try - time.monotonic(), 3, delta=1)
+            with patch.object(buyer, "refresh_clearance", return_value=True):
+                main.next_try = float("-inf")
+                buyer.renew(dw)
+            self.assertIn("又能过", buyer.sent[-1])
+
+    def test_renewal_goes_through_its_own_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            started = []
+
+            class FakeChrome:
+                def __init__(self, executable, profile, port, args):
+                    started.append(args)
+                    self.page = mock.Mock()
+                    self.page.context.cookies.return_value = [{"name": "cf_clearance", "value": "fresh"}]
+                    self.page.title.return_value = "購物車 - BOILCLOUD"
+                    self.page.evaluate.return_value = "Mozilla/5.0 Chrome/148.0.0.0"
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            import watcher.fac_autobuy as fa
+            with patch.dict(ba.os.environ, {"DISPLAY": ":99"}), patch.object(ba.time, "sleep"), \
+                    patch.object(fa, "chrome_executable", return_value="chromium"), \
+                    patch.object(fa, "ChromeSession", FakeChrome):
+                self.assertTrue(buyer.refresh_clearance(buyer.exits[2]))
+            body = base64.b64decode(started[0][0].split(",", 1)[1]).decode()
+            self.assertIn("127.0.0.1:1084", body)
+            # Saved for that exit only; the sessions on the main exit keep theirs.
+            self.assertEqual(json.loads((Path(tmp) / "c_bv.json").read_text("utf-8"))["cookie"]["value"], "fresh")
+            self.assertEqual(buyer.session.cookies.get("cf_clearance"), "clr-main")
+            self.assertEqual(buyer.public_session.cookies.get("cf_clearance"), "clr-main")
 
     def test_target_card_warns_when_the_balance_cannot_pay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -786,24 +970,46 @@ class BuyerTest(unittest.TestCase):
                     self.assertTrue(buyer.refresh_clearance())
                 self.assertEqual(buyer.session.cookies.get("cf_clearance"), "new")
                 # The challenge never cleared: the old cookie is not taken as new.
-                buyer.clearance_tried = float("-inf")
                 buyer.cfg["clearance_timeout_seconds"] = 0.05
                 with patch.object(fa, "ChromeSession", lambda *a: FakeChrome([])):
                     self.assertFalse(buyer.refresh_clearance())
                 self.assertEqual(buyer.session.cookies.get("cf_clearance"), "new")
 
-    def test_old_clearance_is_renewed_before_a_sale(self):
+    def test_renewal_gives_up_sooner_while_links_are_armed(self):
+        import watcher.fac_autobuy as fa
+
         with tempfile.TemporaryDirectory() as tmp:
             buyer = self.buyer(tmp, FakeSite())
-            buyer.clearance_at = time.time() - 25 * 60
-            with patch.object(buyer, "refresh_clearance", return_value=True) as refresh:
-                buyer.renew_if_old(near_sale=False)  # 25 min: still fine normally
-                refresh.assert_not_called()
-                buyer.renew_if_old()  # ... but not with a sale near
-                refresh.assert_called_once()
-                buyer.clearance_at = time.time() - 28 * 60
-                buyer.renew_if_old(near_sale=False)  # before the 30-min end
-                self.assertEqual(refresh.call_count, 2)
+            gotos = []
+
+            class StuckChrome:  # Cloudflare never lets it through
+                def __init__(self, *args):
+                    self.page = mock.Mock()
+                    self.page.context.cookies.return_value = []
+                    self.page.title.return_value = "Just a moment..."
+                    self.page.goto.side_effect = lambda *a, **k: gotos.append(k["timeout"])
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            clock = [0.0]
+
+            def sleep(seconds):
+                clock[0] += seconds
+            with patch.dict(ba.os.environ, {"DISPLAY": ":99"}), patch.object(ba.time, "sleep", side_effect=sleep), \
+                    patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(fa, "chrome_executable", return_value="chromium"), \
+                    patch.object(fa, "ChromeSession", StuckChrome):
+                self.assertFalse(buyer.refresh_clearance())
+                self.assertAlmostEqual(clock[0], 60, delta=1)  # idle: up to 60 s
+                buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+                clock[0] = 0.0
+                self.assertFalse(buyer.refresh_clearance())
+                self.assertAlmostEqual(clock[0], 11, delta=1)  # buying: 11 s, then a fresh try
+            self.assertEqual(gotos, [40000, 11000])
 
     def test_invoice_and_service_status(self):
         self.assertEqual(ba.invoice_status(invoice_page("已退款")), "Refunded")
@@ -1074,6 +1280,60 @@ class BuyerTest(unittest.TestCase):
             buyer.poll_armed()
             self.assertFalse(buyer.bursting(url))
             self.assertEqual(buyer.sent, [])
+
+    def test_tg_group_link_with_a_waiting_target_card_is_read_every_second(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            cards = [{"pid": 540, "name": "2027 羊年 SeedNet 300Mbps VPS", "stock": 0, "bandwidth": DYNAMIC,
+                      "cycle": ("annually", "年繳")}]
+            buyer = self.buyer(tmp, site)
+            buyer.cfg["bursts"] = False
+            buyer.session.request = buyer.public_session.request = mock.Mock(side_effect=self.festive(site, cards))
+            url = BASE + "store/festive-offer"
+            buyer.arm([url], "tg-channel", True, text="羊年 SeedNet 開賣")
+            buyer.poll_armed()
+            entry = buyer.armed[url]
+            self.assertTrue(buyer.rushing(entry))
+            self.assertAlmostEqual(entry["next"] - time.monotonic(), 1.0, delta=0.5)
+            self.assertNotIn("整点", "".join(buyer.sent))
+            self.assertFalse(buyer.bursting(url))
+            # Read at 1 s spacing while rushing.
+            with patch.object(buyer, "request", wraps=buyer.request) as request:
+                entry["next"] = 0
+                buyer.poll_armed()
+            self.assertEqual(request.call_args_list[0].kwargs["spacing"], 1.0)
+            # After the rush: kept armed at the usual pace, told once.
+            entry["rush_until"] = time.monotonic() - 1
+            for _ in range(2):
+                entry["next"] = 0
+                buyer.poll_armed()
+            self.assertIn(url, buyer.armed)
+            self.assertEqual(sum("一直没货" in text for text in buyer.sent), 1)
+            self.assertAlmostEqual(entry["next"] - time.monotonic(), 20.0, delta=1)
+            # A new TG post: looked at now, and rushed again.
+            entry["next"] = time.monotonic() + 300
+            buyer.arm([url], "tg-channel", True, text="補貨")
+            self.assertLessEqual(entry["next"], time.monotonic())
+            self.assertNotIn("rush_until", entry)
+            # Stock: bought.
+            cards[0]["stock"] = 2
+            buyer.poll_armed()
+            self.assertIsNotNone(site.posted_checkout)
+
+    def test_monitor_armed_group_with_a_waiting_card_is_not_rushed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            cards = [{"pid": 540, "name": "2027 羊年 SeedNet 300Mbps VPS", "stock": 0, "bandwidth": DYNAMIC,
+                      "cycle": ("annually", "年繳")}]
+            buyer = self.buyer(tmp, site)
+            buyer.cfg["bursts"] = False
+            buyer.session.request = buyer.public_session.request = mock.Mock(side_effect=self.festive(site, cards))
+            url = BASE + "store/festive-offer"
+            buyer.arm([url], "boilcloud_sale", True)
+            buyer.poll_armed()
+            self.assertIn(url, buyer.armed)
+            self.assertFalse(buyer.rushing(buyer.armed[url]))
+            self.assertIn("等 BOIL 的 TG 帖子", buyer.sent[0])
 
     def test_bursts_stop_after_the_max_hours(self):
         with tempfile.TemporaryDirectory() as tmp:
