@@ -1,0 +1,13 @@
+[Unit]
+Description=SOCKS exit for boil-autobuy, main account: SSH -D to HK99U (BOIL Hyper HKT, dynamic IP): main account's everyday exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1089 -i /root/.ssh/id_ed25519_boil_main -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=boil-hk99u -o StrictHostKeyChecking=yes -o CheckHostIP=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@boilhkt99u.imgamer.top
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

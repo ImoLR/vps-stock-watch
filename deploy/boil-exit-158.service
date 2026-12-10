@@ -1,0 +1,13 @@
+[Unit]
+Description=SOCKS exit for boil-autobuy, main account: SSH -D to 158 (BOIL 蛇年 HiNet, dynamic IP): main account's backup exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1090 -i /root/.ssh/id_ed25519_boil_main -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=boil-158 -o StrictHostKeyChecking=yes -o CheckHostIP=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@boilhinet.imgamer.top
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

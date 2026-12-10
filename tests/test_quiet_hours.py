@@ -116,7 +116,7 @@ class BuyerQuietHoursTest(unittest.TestCase):
             with patch.object(ba, "in_quiet_hours", return_value=False):
                 self.assertFalse(buyer.quiet_step())
                 self.assertFalse(buyer.quiet_step())
-            buyer.refresh_clearance.assert_called_once_with(buyer.main_exit)
+            buyer.refresh_clearance.assert_called_once_with(buyer.main_exit, keep=False)
             buyer.check_login.assert_called_once_with()
             # Not quiet any more: the background keeper may renew again.
             self.assertFalse(buyer.quiet)
@@ -137,7 +137,7 @@ class BuyerQuietHoursTest(unittest.TestCase):
             with patch.object(ba, "in_quiet_hours", return_value=False):
                 buyer.quiet_step()
             self.assertIn("⚠️", buyer.sent[-1])
-            self.assertIn("Cloudflare 通行证、登录没通过", buyer.sent[-1])
+            self.assertIn("Cloudflare 通行证（main）、登录没通过", buyer.sent[-1])
             self.assertIn("登录 没查成", buyer.sent[-1])
 
     def test_no_quiet_hours_by_default(self):

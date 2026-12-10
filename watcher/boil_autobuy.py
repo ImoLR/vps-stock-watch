@@ -200,6 +200,15 @@ DEFAULTS: Dict[str, Any] = {
     "clearance_renew_near_sale_minutes": 20,
     # A clearance older than this is not used to buy (it ends at 30).
     "clearance_usable_minutes": 28,
+    "clearance_lifetime_minutes": 30,
+    # A sale signal renews every exit, except that the main exit's clearance
+    # with at least this long left is only checked: the browser opens the
+    # cart page with it (not deleted) and Cloudflare either still accepts it
+    # (kept, nothing new) or challenges it (passed: a new one). So the one in
+    # hand is never thrown away for a try that might get stuck (user, 2026-12-11).
+    "presale_check_remaining_minutes": 15,
+    # The main exit's name in logs and Telegram (``proxy`` is its tunnel).
+    "exit_name": "main",
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
     # e.g. [{name: datawave-hk2, proxy: "socks5://127.0.0.1:1083"}]. Each has
     # its own clearance (data/boil_clearance_<name>.json), renewed only while
@@ -305,7 +314,9 @@ class Exit:
         self.next_try = float("-inf")     # monotonic: no renewal before this
         self.down_until = float("-inf")   # monotonic: tunnel down
         self.renew_after: Optional[float] = None  # minutes: this one's random renewal age
-        self.fresh = False                # a sale may be near: renew it now
+        self.fresh: Optional[str] = None  # a sale may be near: "renew" or "check" it now
+        self.blocked_until = float("-inf")  # monotonic: BOIL blocked this exit
+        self.told_blocked = float("-inf")   # monotonic: last Telegram about that
         try:
             saved = json.loads(path.read_text("utf-8"))
             self.ua, self.cookie, self.at = str(saved["ua"]), dict(saved["cookie"]), float(saved.get("at") or 0)
@@ -870,11 +881,14 @@ class BoilAutoBuyer:
         self.quiet = False
         # The exits: refreshes always use the main one, a buy the first good one.
         clearance_path = Path(str(cfg["clearance_file"]))
-        self.main_exit = Exit("main", str(cfg.get("proxy") or "").strip(), clearance_path, main=True)
+        self.main_exit = Exit(str(cfg["exit_name"]), str(cfg.get("proxy") or "").strip(), clearance_path, main=True)
         self.exits = [self.main_exit] + [
             Exit(str(item["name"]), str(item["proxy"]).strip(),
                  clearance_path.with_name("%s_%s%s" % (clearance_path.stem, item["name"], clearance_path.suffix)))
             for item in (cfg["backup_exits"] or []) if self.main_exit.proxy]
+        # The configured main exit; after a fail-over it becomes main again
+        # once it can be used and no sale is near (see go_home).
+        self.home = self.main_exit
         self.exit = self.main_exit
         self._dress(self.public_session, self.main_exit)
         self._dress(self.session, self.main_exit)
@@ -935,7 +949,7 @@ class BoilAutoBuyer:
         """Good to buy through: not challenged since its renewal, clearance
         not about to end, tunnel up. The main exit needs no clearance while
         Cloudflare has asked for none."""
-        if exit_.stale or time.monotonic() < exit_.down_until:
+        if exit_.stale or time.monotonic() < max(exit_.down_until, exit_.blocked_until):
             return False
         age = exit_.age_minutes()
         if age is None:
@@ -946,6 +960,67 @@ class BoilAutoBuyer:
         """A buy starts on the main exit, or on the first good backup while
         the main one isn't good."""
         self.use_exit(next((e for e in self.exits if self.exit_ok(e)), self.main_exit))
+
+    def make_main(self, to: Exit) -> None:
+        """``to`` becomes the main exit: refreshes, the buy line's first
+        choice and the everyday renewals go through it."""
+        old = self.main_exit
+        if to is old:
+            return
+        old.main, to.main = False, True
+        self.main_exit = to
+        self.exits = [to] + [e for e in self.exits if e is not to]
+        self._dress(self.public_session, to)
+        self.use_exit(to)
+        if not self.exit_ok(to) or to.age_minutes() is None:
+            to.fresh = "renew"
+        LOG.warning("main exit: %s -> %s", old.name, to.name)
+
+    def fail_over(self, exit_: Exit, why: str) -> bool:
+        """``exit_`` can't be used for now (blocked by BOIL, or its tunnel is
+        down): the main account goes on through the next usable exit, and if
+        ``exit_`` was the main one, refreshes do too (user, 2026-12-11: HK99U
+        blocked as a sale shows up -> 158 at once). False if none is left."""
+        now = time.monotonic()
+        nxt = next((e for e in self.exits if e is not exit_
+                    and now >= e.blocked_until and now >= e.down_until), None)
+        if nxt is None:
+            return False
+        LOG.warning("exit %s: %s; going on through %s", exit_.name, why, nxt.name)
+        if exit_.main:
+            self.make_main(nxt)
+        elif exit_ is self.exit:
+            self.use_exit(nxt)
+        return True
+
+    def exit_blocked(self, exit_: Exit, why: str) -> bool:
+        """BOIL blocked ``exit_`` (a block page, not a challenge): it rests
+        blocked_pause_minutes, and the account goes on through another exit
+        (see fail_over). False if none is left: the caller stops everything."""
+        minutes = float(self.cfg["blocked_pause_minutes"])
+        exit_.blocked_until = time.monotonic() + minutes * 60
+        exit_.stale = True
+        if not self.fail_over(exit_, "blocked (%s)" % why):
+            return False
+        if time.monotonic() - exit_.told_blocked > 12 * 3600:
+            exit_.told_blocked = time.monotonic()
+            self.notify("⛔ <b>BOIL 拦了出口 %s</b>（%s）\n主账号马上改走 %s；%s %g 分钟内不再用，"
+                        "之后没在抢购时自动换回。"
+                        % (html.escape(exit_.name), html.escape(why), html.escape(self.main_exit.name),
+                           html.escape(exit_.name), minutes))
+        return True
+
+    def go_home(self) -> None:
+        """After a fail-over: the configured main exit takes over again once
+        it may be used and no sale is near (its clearance is renewed first)."""
+        home = self.home
+        now = time.monotonic()
+        if (self.main_exit is home or self.armed or self.near_sale
+                or now < home.blocked_until or now < home.down_until):
+            return
+        LOG.info("main exit %s usable again: back to it", home.name)
+        self.make_main(home)
+        home.fresh = "renew"
 
     def _load_cookies(self) -> None:
         try:
@@ -1060,8 +1135,12 @@ class BoilAutoBuyer:
             self.challenged(url, public, rounds)
             response = self._send(session, method, urljoin(self.base_url, url), **kwargs)
         if response.status_code in (403, 429) or is_challenge_page(response.text):
-            raise BlockedError("HTTP %s for %s%s" % (response.status_code, url,
-                                                     " (Cloudflare challenge)" if cf_challenge(response) else ""))
+            why = "HTTP %s for %s%s" % (response.status_code, url,
+                                        " (Cloudflare challenge)" if cf_challenge(response) else "")
+            # Refused before BOIL acted on it: sent again through another exit.
+            if self.exit_blocked(self.main_exit if public else self.exit, why):
+                return self._request(method, url, public, referer, **kwargs)
+            raise BlockedError(why)
         if not public:
             self._save_cookies()
         return response
@@ -1085,6 +1164,14 @@ class BoilAutoBuyer:
                 self.exit_down(exc)
                 return self._send(session, method, url, **kwargs)
             minutes = float(self.cfg["direct_fallback_minutes"])
+            main = self.main_exit
+            main.down_until = time.monotonic() + minutes * 60
+            if self.fail_over(main, "tunnel down (%s)" % type(exc).__name__):
+                self.notify("⚠️ <b>BOIL 出口 %s 的隧道不通</b>（%s）\n主账号改走 %s，%g 分钟后没在抢购时换回。"
+                            % (html.escape(main.name), html.escape(type(exc).__name__),
+                               html.escape(self.main_exit.name), minutes))
+                return self._send(session, method, url, **kwargs)
+            main.down_until = float("-inf")
             self.direct_until = time.monotonic() + minutes * 60
             LOG.warning("tunnel down (%s): direct for %g min", type(exc).__name__, minutes)
             self.notify("⚠️ <b>BOIL 隧道不通</b>（%s）\n接下来 %g 分钟改从本机直连 BOIL。"
@@ -1153,13 +1240,17 @@ class BoilAutoBuyer:
         raise ChallengeError("Cloudflare challenge on %s: no exit passed within %g min"
                              % (url, float(self.cfg["challenge_wait_minutes"])))
 
-    def refresh_clearance(self, exit_: Optional[Exit] = None) -> bool:
+    def refresh_clearance(self, exit_: Optional[Exit] = None, keep: bool = False) -> bool:
         """Open the cart page once in a plain Chromium (it passes Cloudflare's
         challenge by itself) through ``exit_`` (default: the main one), then
         give its cf_clearance and user agent to the sessions using that exit.
         Only BOIL and Cloudflare's challenge host go through the tunnel, so
-        the clearance matches the IP of every request. One Chromium at a time."""
+        the clearance matches the IP of every request. One Chromium at a time.
+        ``keep``: open it with the exit's current clearance instead of none;
+        if Cloudflare still accepts it, it is kept as it is (same end time).
+        A block page there blocks the exit (see exit_blocked)."""
         exit_ = exit_ or self.main_exit
+        keep = keep and exit_.cookie is not None
         now = time.monotonic()
         if not os.environ.get("DISPLAY"):
             LOG.error("Cloudflare challenge on cart.php, but no DISPLAY for Chromium (run under xvfb-run)")
@@ -1173,6 +1264,7 @@ class BoilAutoBuyer:
         old_age = exit_.age_minutes()
         timeout = float(self.cfg["urgent_clearance_timeout_seconds" if self.armed else "clearance_timeout_seconds"])
         cookie = None
+        block_title = ""
         with self.chrome_lock:
             chrome = ChromeSession(chrome_executable(), str(self.cfg["browser_profile"]), int(self.cfg["browser_port"]), args)
             try:
@@ -1182,6 +1274,10 @@ class BoilAutoBuyer:
                 # "renewed" cookie would be the old one, dying at its old time
                 # (2026-11-27 21:54: "renewed", challenged 3 min later).
                 chrome.page.context.clear_cookies(name="cf_clearance")
+                if keep:
+                    # The profile is shared by every exit: put this one's back.
+                    chrome.page.context.add_cookies([{key: value for key, value in exit_.cookie.items() if key in (
+                        "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")}])
                 chrome.page.goto(urljoin(self.base_url, "cart.php?a=view"), wait_until="domcontentloaded",
                                  timeout=min(40.0, timeout) * 1000)
                 # Passed: the cookie is set and the shop's own page is back (on the
@@ -1197,6 +1293,9 @@ class BoilAutoBuyer:
                         title = ""
                     if found is not None and "boilcloud" in title.lower():
                         cookie = found  # only a page that really passed counts
+                        break
+                    if re.search(r"attention required|access denied|blocked", title, re.I):
+                        block_title = title  # a block page, not a challenge
                         break
                 # The user agent the page really sends (Chrome reduces it to
                 # Chrome/N.0.0.0; the clearance is tied to that exact string).
@@ -1214,9 +1313,18 @@ class BoilAutoBuyer:
                 LOG.exception("Chromium could not pass the Cloudflare challenge (exit %s)", exit_.name)
             finally:
                 chrome.stop()
+        if block_title:
+            LOG.warning("exit %s: block page in Chromium (%s)", exit_.name, block_title)
+            self.exit_blocked(exit_, "浏览器打开购物车页被拦：%s" % block_title)
+            return False
         if cookie is None:
             LOG.warning("Cloudflare's challenge not passed after %.0fs (exit %s)", time.monotonic() - now, exit_.name)
             return False
+        if keep and str(cookie.get("value")) == str(exit_.cookie.get("value")):
+            exit_.stale = False
+            LOG.info("cf_clearance of exit %s still accepted (%.0f min old): kept, checked in %.0fs",
+                     exit_.name, old_age or 0, time.monotonic() - now)
+            return True
         exit_.ua, exit_.cookie, exit_.at, exit_.stale = ua, cookie, time.time(), False
         exit_.renew_after = None  # a new random age for the next one
         if exit_.main:
@@ -1233,8 +1341,8 @@ class BoilAutoBuyer:
 
     def renew(self, exit_: Exit, urgent: bool = False) -> bool:
         """One renewal of ``exit_``; a failure sets when to try again."""
-        exit_.fresh = False  # tried once; a failure leaves the old one in use
-        ok = self.refresh_clearance(exit_)
+        mode, exit_.fresh = exit_.fresh, None  # tried once; a failure leaves the old one in use
+        ok = self.refresh_clearance(exit_, keep=(mode == "check"))
         if ok:
             if exit_.alerted:
                 self.notify("✅ <b>BOIL 出口 %s 又能过 Cloudflare 验证了</b>" % html.escape(exit_.name))
@@ -1265,7 +1373,7 @@ class BoilAutoBuyer:
         near = self.near_sale or bool(self.armed)
         now = time.monotonic()
         for exit_ in self.exits:
-            if now < exit_.next_try or now < exit_.down_until:
+            if now < exit_.next_try or now < max(exit_.down_until, exit_.blocked_until):
                 continue
             if exit_.fresh:
                 return exit_
@@ -1301,12 +1409,17 @@ class BoilAutoBuyer:
         every exit gets a fresh clearance at once (the keeper renews them),
         however new its last one, so it lasts the whole sale and was passed
         under whatever Cloudflare setting BOIL has just before the sale
-        (user, 2026-12-10). Background renewals still cover posts with no
-        warning."""
+        (user, 2026-12-10). The main exit's one with presale_check_remaining
+        minutes left is only checked, never thrown away (user, 2026-12-11).
+        Background renewals still cover posts with no warning."""
+        left = float(self.cfg["presale_check_remaining_minutes"])
+        life = float(self.cfg["clearance_lifetime_minutes"])
         for exit_ in self.exits:
-            exit_.fresh = True
+            age = exit_.age_minutes()
+            keep = exit_.main and not exit_.stale and age is not None and life - age >= left
+            exit_.fresh = "check" if keep else "renew"
             exit_.next_try = min(exit_.next_try, time.monotonic())
-        LOG.info("a sale may be near: fresh clearance for %s", ", ".join(e.name for e in self.exits))
+        LOG.info("a sale may be near: %s", ", ".join("%s %s" % (e.fresh, e.name) for e in self.exits))
 
     # -- login -------------------------------------------------------------
     @staticmethod
@@ -2192,7 +2305,8 @@ class BoilAutoBuyer:
             except Exception:
                 LOG.exception("login check (%s) failed", why)
         self.quiet = False
-        self.notify(ready_text("BOIL", why, [("Cloudflare 通行证", renewed), ("登录", login)], self.ready_state()))
+        self.notify(ready_text("BOIL", why, [("Cloudflare 通行证（%s）" % self.main_exit.name, renewed), ("登录", login)],
+                               self.ready_state()))
 
     def ready_state(self) -> str:
         if self.switch.control.paused():
@@ -2251,6 +2365,7 @@ class BoilAutoBuyer:
                 if near and not self.near_sale:
                     self.presale_signal()
                 self.near_sale = near
+                self.go_home()
                 if self.armed:
                     if self.poll_armed():
                         continue

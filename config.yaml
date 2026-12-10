@@ -232,13 +232,16 @@ boil_autobuy:
   slow_poll_seconds: 300
   blocked_pause_minutes: 60
   login_check_hours: 12
-  # Through TCS SeedNet (dynamic IP, can be changed): boil-egress.service.
-  proxy: socks5://127.0.0.1:1082
-  # Exit group (user, 2026-11-28): a challenge mid-buy goes on through the
-  # next backup (DataWave HK2 :1083, then BestVM HK 年付 :1084); only for
-  # buying, refreshes stay on TCS. Empty until their tunnels are set up and
-  # tested with the user's BOIL test account.
-  backup_exits: []
+  # Main account's exits (user, 2026-12-11): HK99U (BOIL Hyper HKT, dynamic
+  # IP) every day, boil-exit-hk99u.service; 158 (BOIL 蛇年 HiNet, dynamic IP)
+  # as its backup, boil-exit-158.service: untouched day to day, given its own
+  # clearance when a sale may be near; a block or a dead tunnel on HK99U moves
+  # the account (refreshes too) to 158 at once, back once no sale is near.
+  # TCS SeedNet (boil-egress :1082) is kept for other accounts.
+  proxy: socks5://127.0.0.1:1089
+  exit_name: hk99u
+  backup_exits:
+    - {name: "158", proxy: "socks5://127.0.0.1:1090"}
   # 2026-11-28 (user): no hourly bursts; BOIL's TG post comes with the stock.
   bursts: false
   # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links
