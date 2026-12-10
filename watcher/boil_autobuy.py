@@ -159,6 +159,9 @@ DEFAULTS: Dict[str, Any] = {
     # new random gap each time: order steps 1-2 s (user, 2026-12-10).
     "page_spacing_seconds": 4,
     "order_spacing_seconds": [1.0, 2.0],
+    # ... except the configure page (billing cycle, hostname, password, OS):
+    # a person stays longer there (user, 2026-12-10).
+    "configure_spacing_seconds": [2.0, 3.0],
     # A posted product link that still says 缺貨中 (BOIL's post can beat the
     # stock by a couple of seconds): opened again every second for this long,
     # if it may be a target (user, 2026-11-27).
@@ -195,10 +198,6 @@ DEFAULTS: Dict[str, Any] = {
     # a day, ~25 s each.
     "clearance_renew_minutes": [20, 26],
     "clearance_renew_near_sale_minutes": 20,
-    # When a sale may be near (an alert window opens or a link is armed),
-    # every exit gets a fresh clearance at once, so it lasts the ~10 min sale;
-    # one renewed less than this long ago is kept (user, 2026-12-10).
-    "presale_fresh_minutes": 3,
     # A clearance older than this is not used to buy (it ends at 30).
     "clearance_usable_minutes": 28,
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
@@ -1300,18 +1299,14 @@ class BoilAutoBuyer:
     def presale_signal(self) -> None:
         """A sale may be near (an alert window opened or a link was armed):
         every exit gets a fresh clearance at once (the keeper renews them),
-        unless renewed less than presale_fresh_minutes ago, so it lasts the
-        whole sale. Background renewals still cover posts with no warning
-        (user, 2026-12-10)."""
-        keep = float(self.cfg["presale_fresh_minutes"])
-        names = []
+        however new its last one, so it lasts the whole sale and was passed
+        under whatever Cloudflare setting BOIL has just before the sale
+        (user, 2026-12-10). Background renewals still cover posts with no
+        warning."""
         for exit_ in self.exits:
-            age = exit_.age_minutes()
-            if exit_.stale or age is None or age >= keep:
-                exit_.fresh = True
-                exit_.next_try = min(exit_.next_try, time.monotonic())
-                names.append(exit_.name)
-        LOG.info("a sale may be near: fresh clearance for %s", ", ".join(names) or "none (all fresh)")
+            exit_.fresh = True
+            exit_.next_try = min(exit_.next_try, time.monotonic())
+        LOG.info("a sale may be near: fresh clearance for %s", ", ".join(e.name for e in self.exits))
 
     # -- login -------------------------------------------------------------
     @staticmethod
@@ -1461,7 +1456,8 @@ class BoilAutoBuyer:
                 continue
             data["i"] = data.get("i") or parse_qs(urlparse(response.url).query).get("i", ["0"])[0]
             # The page's own steps: the configure form (ajax), the cart, checkout.
-            reply = self.request("POST", "cart.php?a=confproduct", spacing=self.spacing, referer=response.url,
+            reply = self.request("POST", "cart.php?a=confproduct", referer=response.url,
+                                 spacing=self.spacing if quiet else self.cfg["configure_spacing_seconds"],
                                  headers={"X-Requested-With": "XMLHttpRequest"}, data=dict(data, ajax="1"))
             errors = BeautifulSoup(reply.text, "lxml").get_text(" ", strip=True)
             if errors:

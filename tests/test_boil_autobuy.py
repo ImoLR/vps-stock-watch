@@ -393,7 +393,7 @@ class BuyerTest(unittest.TestCase):
             "promo_file": str(Path(tmp) / "promo.json"),
             "alert_file": str(Path(tmp) / "alert.json"),
             "clearance_file": str(Path(tmp) / "clearance.json"),
-            "page_spacing_seconds": 0, "order_spacing_seconds": 0,
+            "page_spacing_seconds": 0, "order_spacing_seconds": 0, "configure_spacing_seconds": 0,
         }}
         with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), \
                 patch.object(ba, "telegram_credentials", return_value={"token": None, "chat_id": None}):
@@ -899,12 +899,12 @@ class BuyerTest(unittest.TestCase):
             buyer = self.exits_buyer(tmp, FakeSite())
             main, dw, bv = buyer.exits
             main.at = time.time() - 12 * 60
-            dw.at = time.time() - 60  # renewed a minute ago: kept
+            dw.at = time.time() - 60  # renewed a minute ago: renewed again all the same
             bv.cookie = None
             main.next_try = time.monotonic() + 600  # backing off after a failure
             self.assertIsNone(buyer.due_renewal())
             buyer.presale_signal()
-            self.assertEqual([e.fresh for e in buyer.exits], [True, False, True])
+            self.assertEqual([e.fresh for e in buyer.exits], [True, True, True])
             renewed = []
 
             def renew(exit_=None):
@@ -919,7 +919,7 @@ class BuyerTest(unittest.TestCase):
                     if exit_ is None:
                         break
                     buyer.renew(exit_)
-            self.assertEqual(renewed, ["main", "bv"])
+            self.assertEqual(renewed, ["main", "dw", "bv"])
 
     def test_a_new_alert_window_is_a_sale_signal_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -953,9 +953,11 @@ class BuyerTest(unittest.TestCase):
             site = FakeSite()
             buyer = self.buyer(tmp, site)
             buyer.cfg["order_spacing_seconds"] = [1.0, 2.0]
+            buyer.cfg["configure_spacing_seconds"] = [2.0, 3.0]
             clock = [1000.0]
             gaps = []
             sent = []
+            urls = []
             submitted = []
 
             def sleep(seconds):
@@ -964,6 +966,7 @@ class BuyerTest(unittest.TestCase):
 
             def request(method, url, **kwargs):
                 sent.append(clock[0])
+                urls.append(url)
                 clock[0] += 0.4  # the page takes 0.4 s to come back
                 return site.request(method, url, **kwargs)
 
@@ -979,11 +982,14 @@ class BuyerTest(unittest.TestCase):
                     patch.object(ba.time, "sleep", side_effect=sleep):
                 self.assertEqual(buyer.order(BASE + "store/festive-offer/product-540"), ba.OrderResult.BOUGHT)
             steps = sent[:submitted[0]]
-            # add, configure, cart, checkout page, invoices, submit: each 1-2 s after the last page came back.
+            # add, configure, cart, checkout page, invoices, submit: each 1-2 s after the last
+            # page came back; the configure form 2-3 s after its page.
             self.assertGreaterEqual(len(steps), 6)
-            for before, after in zip(steps, steps[1:]):
-                self.assertGreaterEqual(after - (before + 0.4), 1.0 - 1e-6)
-                self.assertLessEqual(after - (before + 0.4), 2.0 + 1e-6)
+            for index, (before, after) in enumerate(zip(steps, steps[1:]), 1):
+                low, high = (2.0, 3.0) if "a=confproduct" in urls[index] else (1.0, 2.0)
+                self.assertGreaterEqual(after - (before + 0.4), low - 1e-6)
+                self.assertLessEqual(after - (before + 0.4), high + 1e-6)
+            self.assertIn("a=confproduct", "".join(urls[:submitted[0]]))
             self.assertGreater(len({round(g, 3) for g in gaps}), 2)  # random, not one fixed gap
 
     def test_renewal_goes_through_its_own_exit(self):
