@@ -33,6 +33,10 @@ short links resolved to PIDs; pushed like the FAC channel, never polled.
 group) with a sale or topic word is relayed at once; anyone else's message
 naming the topic is collected and sent as a digest every few hours. Every
 hit is also appended to a JSONL log. Never wakes an auto-buyer.
+
+Pins (2026-12-10, user): for a relay with an alert file (BOIL), an older
+post pinned now is relayed again with a 📌 note, and with a sale word it
+opens an alert window (see ``handle_pin``).
 """
 from __future__ import annotations
 
@@ -69,6 +73,10 @@ DEFAULT_KEYWORDS = (
     "限时", "限量", "活動", "活动", "週年", "周年", "anniversary",
 )
 FAC_HOSTS = ("fachost.cloud", "fachost.com")
+# A post pinned within this long of being sent was relayed when it came.
+PIN_FRESH_SECONDS = 600
+# One pin is handled once, whichever update reports it first.
+PIN_REPEAT_SECONDS = 1800
 
 
 def link_pattern(hosts: Iterable[str]) -> "re.Pattern[str]":
@@ -169,6 +177,14 @@ def format_relay(
     if link:
         lines.extend(["", '<a href="%s">打开原消息</a>' % html.escape(link, quote=True)])
     return "\n".join(lines)
+
+
+def pinned_id(message: Any) -> Optional[int]:
+    """The post a "pinned «…»" service message points at, else None."""
+    if type(getattr(message, "action", None)).__name__ != "MessageActionPinMessage":
+        return None
+    value = getattr(message, "reply_to_msg_id", None)
+    return int(value) if value else None
 
 
 def text_digest(text: str) -> str:
@@ -384,20 +400,25 @@ def announced_time(text: str, now: Optional[float] = None) -> Optional[float]:
     return when if when - now <= 24 * 3600 else None
 
 
-def open_prep_alert(relay: "Relay", text: str, urls: Iterable[str], now: Optional[float] = None) -> bool:
+def open_prep_alert(relay: "Relay", text: str, urls: Iterable[str], now: Optional[float] = None,
+                    pinned: Optional[int] = None) -> bool:
     """An announcement (sale words, no shop link) opens an alert window: 20
     minutes at 3 s, or 2 s from 2 minutes before to 3 minutes after the time
-    it names."""
-    if not relay.alert_file or not relay.prep_words or relay.link.search(" ".join(urls) + " " + (text or "")):
+    it names. An older post BOIL pins now (``pinned``: its id) counts even
+    with a shop link: the pin is the news, and it never wakes a buyer."""
+    if not relay.alert_file or not relay.prep_words:
+        return False
+    if pinned is None and relay.link.search(" ".join(urls) + " " + (text or "")):
         return False
     lowered = (text or "").casefold()
     if not any(word.casefold() in lowered for word in relay.prep_words):
         return False
     now = time.time() if now is None else now
+    prefix = "pin-%d-" % pinned if pinned is not None else ""
     when = announced_time(text, now)
     if when is not None and when - now > 120:
-        return open_alert(relay.alert_file, "announce-%d" % int(when), 5, 2, start=when - 120, now=now)
-    return open_alert(relay.alert_file, "announce", 20, 3, now=now)
+        return open_alert(relay.alert_file, "%sannounce-%d" % (prefix, int(when)), 5, 2, start=when - 120, now=now)
+    return open_alert(relay.alert_file, prefix + "announce", 20, 3, now=now)
 
 
 class FacTelegramWatch:
@@ -437,6 +458,8 @@ class FacTelegramWatch:
         self.state.data.setdefault("topic_groups", {})
         self._empty_logged: Set[int] = set()
         self.http = requests.Session()
+        # "chat:post" -> when its pin was handled (time.monotonic()).
+        self._pins: Dict[str, float] = {}
 
     async def notify(self, message: str) -> None:
         if not self.bot:
@@ -487,6 +510,20 @@ class FacTelegramWatch:
 
     async def handle_channel(self, message: Any, edited: bool = False) -> None:
         relay = self.by_channel.get(int(getattr(message, "chat_id", 0) or 0), self.relays[0])
+        pin = pinned_id(message)
+        if pin is not None:
+            # The "pinned «…»" line itself (pushed, pulled or caught up): once.
+            async with self._lock:
+                state = self.state.relay(relay.state_key)
+                if state["digests"].get(str(message.id)) == "pin":
+                    return
+                state["digests"][str(message.id)] = "pin"
+                last = state["channel_last_id"]
+                if last is None or message.id > last:
+                    state["channel_last_id"] = message.id
+                self.state.save()
+            await self.handle_pin(relay, relay.channel_id, pin)
+            return
         async with self._lock:
             state = self.state.relay(relay.state_key)
             key = str(message.id)
@@ -549,6 +586,50 @@ class FacTelegramWatch:
                 "group", message.date, message.raw_text, urls, link, _display(sender), reason,
                 vendor=relay.name, pattern=relay.link,
             )
+        )
+
+    async def handle_pin(self, relay: Relay, chat_id: int, pinned: int, pinner: Optional[int] = None) -> None:
+        """A post was pinned in ``relay``'s channel or group (user, 2026-12-10).
+        A post pinned within minutes of being sent was relayed when it came;
+        an older one pinned now is news again: relayed with a 📌 note and,
+        with a sale word, it opens an alert window (see open_prep_alert). In
+        the group only a pin by BOIL's own accounts, or of their post or a
+        channel post, counts. Relays without an alert file ignore pins."""
+        if not relay.alert_file:
+            return
+        key = "%s:%s" % (chat_id, pinned)
+        if time.monotonic() - self._pins.get(key, float("-inf")) < PIN_REPEAT_SECONDS:
+            return
+        self._pins[key] = time.monotonic()
+        message = await self.client.get_messages(chat_id, ids=pinned)
+        if message is None:
+            LOG.info("%s pin of %s/%s: post not found", relay.name, chat_id, pinned)
+            return
+        in_group = chat_id != relay.channel_id
+        if in_group:
+            await self.refresh_admins(relay)
+            sender = int(message.sender_id or 0)
+            fwd = getattr(message, "fwd_from", None)
+            if not (pinner in relay.admins or sender in relay.admins or sender == relay.channel_id
+                    or (fwd and getattr(fwd, "channel_post", None))):
+                LOG.info("%s group pin of %s by %s skipped (not BOIL's own)", relay.name, pinned, pinner)
+                return
+        if message.date is not None and time.time() - message.date.timestamp() < PIN_FRESH_SECONDS:
+            LOG.info("%s pinned its new post %s/%s (relayed when sent)", relay.name, chat_id, pinned)
+            return
+        text = message.raw_text or ""
+        urls = message_urls(text, message.entities, message.buttons)
+        opened = open_prep_alert(relay, text, urls, pinned=pinned)
+        LOG.info("%s pinned an older post %s/%s%s", relay.name, chat_id, pinned,
+                 ": alert window opened" if opened else "")
+        link = ("https://t.me/c/%s/%s" % (str(chat_id)[4:], pinned) if in_group
+                else self._channel_link(relay, pinned))
+        await self.notify(
+            "📌 <b>%s %s置顶了一条旧帖</b>%s\n\n" % (
+                html.escape(relay.name), "群里" if in_group else "频道",
+                "：已进入警戒（TG 加快拉取，买家先续好通行证）" if opened else "")
+            + format_relay("group" if in_group else "channel", message.date, text, urls, link,
+                           vendor=relay.name, pattern=relay.link)
         )
 
     async def handle_vendor(self, message: Any) -> None:
@@ -844,6 +925,39 @@ class FacTelegramWatch:
                         await self.handle_group(event.message)
                     except Exception:
                         LOG.exception("group message handling failed")
+
+            # Pins: the "pinned «…»" service line (channel and group), and the
+            # channel's own pin update in case no such line comes.
+            pin_relays = [relay for relay in self.relays if relay.alert_file]
+            if pin_relays:
+                from telethon.tl.types import UpdatePinnedChannelMessages
+
+                @self.client.on(events.ChatAction(chats=[relay.channel_id for relay in pin_relays] + [
+                    relay.group_id for relay in pin_relays if relay.group_id is not None]))
+                async def on_pin(event):  # noqa: ANN001
+                    message = event.action_message
+                    pin = pinned_id(message) if message is not None else None
+                    if not event.new_pin or pin is None:
+                        return
+                    chat = int(event.chat_id)
+                    try:
+                        if chat in self.by_channel:
+                            await self.handle_channel(message)
+                        elif chat in self.by_group:
+                            await self.handle_pin(self.by_group[chat], chat, pin, int(message.sender_id or 0))
+                    except Exception:
+                        LOG.exception("pin handling failed")
+
+                @self.client.on(events.Raw(types=UpdatePinnedChannelMessages))
+                async def on_raw_pin(update):  # noqa: ANN001
+                    relay = self.by_channel.get(int("-100%s" % update.channel_id))
+                    if not update.pinned or relay is None or not relay.alert_file:
+                        return
+                    try:
+                        for pin in update.messages:
+                            await self.handle_pin(relay, relay.channel_id, int(pin))
+                    except Exception:
+                        LOG.exception("pin handling failed")
 
             # Topic groups are extras: a group that cannot be opened is dropped
             # with a log line and never holds up the FAC relay.

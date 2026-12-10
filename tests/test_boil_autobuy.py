@@ -728,7 +728,7 @@ class BuyerTest(unittest.TestCase):
             buyer = self.exits_buyer(tmp, FakeSite())
             buyer.session.request = mock.Mock(return_value=self.challenge())
             with self.assertRaises(ba.ChallengeError):
-                buyer.check_cart()
+                buyer.empty_cart()
             self.assertTrue(buyer.main_exit.stale)
             self.assertEqual(buyer.blocked_until, float("-inf"))
             self.assertEqual(buyer.session.request.call_count, 1)  # no exit switch while idle
@@ -799,7 +799,7 @@ class BuyerTest(unittest.TestCase):
 
             buyer.cfg["urgent_retry_seconds"] = 0.01
             with patch.object(buyer, "refresh_clearance", side_effect=renew):
-                buyer.check_cart()
+                buyer.empty_cart()
             self.assertEqual(tries, ["main", "main", "main"])
             self.assertEqual(buyer.session.cookies.get("cf_clearance"), "clr-new")
             self.assertIn("都要过 Cloudflare 验证", buyer.sent[0])
@@ -858,11 +858,20 @@ class BuyerTest(unittest.TestCase):
             buyer = self.exits_buyer(tmp, FakeSite())
             main, dw, bv = buyer.exits
             for exit_ in buyer.exits:
-                exit_.at = time.time() - 25 * 60
-            self.assertIsNone(buyer.due_renewal())  # 25 min: fine normally; backups only near a sale
-            buyer.near_sale = True
+                exit_.at = time.time() - 19.5 * 60
+            self.assertIsNone(buyer.due_renewal())  # under 20 min: fine; backups only near a sale
+            # Normally at a random 20-26 min, a new one after each renewal.
+            self.assertTrue(20 <= main.renew_after <= 26)
+            main.renew_after = 21
+            main.at = time.time() - 21.5 * 60
+            self.assertIs(buyer.due_renewal(), main)
+            main.at = time.time() - 20.5 * 60
+            self.assertIsNone(buyer.due_renewal())
+            buyer.near_sale = True  # near a sale: at 20 min
             self.assertIs(buyer.due_renewal(), main)
             main.at = time.time()
+            self.assertIsNone(buyer.due_renewal())  # backups at 19.5 min: not yet
+            dw.at = bv.at = time.time() - 21 * 60
             self.assertIs(buyer.due_renewal(), dw)
             buyer.quiet = True
             self.assertIsNone(buyer.due_renewal())
@@ -884,6 +893,98 @@ class BuyerTest(unittest.TestCase):
                 main.next_try = float("-inf")
                 buyer.renew(dw)
             self.assertIn("又能过", buyer.sent[-1])
+
+    def test_sale_signal_renews_every_exit_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            main, dw, bv = buyer.exits
+            main.at = time.time() - 12 * 60
+            dw.at = time.time() - 60  # renewed a minute ago: kept
+            bv.cookie = None
+            main.next_try = time.monotonic() + 600  # backing off after a failure
+            self.assertIsNone(buyer.due_renewal())
+            buyer.presale_signal()
+            self.assertEqual([e.fresh for e in buyer.exits], [True, False, True])
+            renewed = []
+
+            def renew(exit_=None):
+                renewed.append(exit_.name)
+                exit_.cookie, exit_.at = {"value": "clr"}, time.time()
+                return True
+
+            buyer.near_sale = True
+            with patch.object(buyer, "refresh_clearance", side_effect=renew):
+                while True:
+                    exit_ = buyer.due_renewal()
+                    if exit_ is None:
+                        break
+                    buyer.renew(exit_)
+            self.assertEqual(renewed, ["main", "bv"])
+
+    def test_a_new_alert_window_is_a_sale_signal_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.buyer(tmp, site)
+            buyer.main_exit.ua, buyer.main_exit.cookie = "UA", {"value": "clr"}
+            buyer.main_exit.at = time.time() - 10 * 60
+            buyer.quiet_step = mock.Mock(return_value=False)
+            buyer.get_ready = mock.Mock()
+            buyer.keep_clearances = mock.Mock()
+            ba.open_alert(buyer.cfg["alert_file"], "announce", 20, 3)
+            signals = []
+            loops = []
+
+            def sleep(seconds):
+                loops.append(seconds)
+                if len(loops) >= 3:
+                    buyer.stopping = True
+
+            with patch.object(buyer, "presale_signal", side_effect=lambda: signals.append(1)), \
+                    patch.object(ba.time, "sleep", side_effect=sleep), \
+                    patch.object(buyer.switch, "startup"):
+                buyer.run()
+            self.assertEqual(signals, [1])  # once per window, not every loop
+            self.assertTrue(buyer.near_sale)
+            # No logged-in cart (or any) page while idle (user, 2026-12-10).
+            self.assertEqual(site.calls, [])
+
+    def test_order_steps_wait_a_random_1_to_2_s_after_each_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.buyer(tmp, site)
+            buyer.cfg["order_spacing_seconds"] = [1.0, 2.0]
+            clock = [1000.0]
+            gaps = []
+            sent = []
+            submitted = []
+
+            def sleep(seconds):
+                gaps.append(seconds)
+                clock[0] += seconds
+
+            def request(method, url, **kwargs):
+                sent.append(clock[0])
+                clock[0] += 0.4  # the page takes 0.4 s to come back
+                return site.request(method, url, **kwargs)
+
+            def post(url, **kwargs):
+                sent.append(clock[0])
+                submitted.append(len(sent))
+                return site.post_checkout(url, **kwargs)
+
+            buyer.session.request = mock.Mock(side_effect=request)
+            buyer.session.post = mock.Mock(side_effect=post)
+            buyer.cart_dirty = False
+            with patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(ba.time, "sleep", side_effect=sleep):
+                self.assertEqual(buyer.order(BASE + "store/festive-offer/product-540"), ba.OrderResult.BOUGHT)
+            steps = sent[:submitted[0]]
+            # add, configure, cart, checkout page, invoices, submit: each 1-2 s after the last page came back.
+            self.assertGreaterEqual(len(steps), 6)
+            for before, after in zip(steps, steps[1:]):
+                self.assertGreaterEqual(after - (before + 0.4), 1.0 - 1e-6)
+                self.assertLessEqual(after - (before + 0.4), 2.0 + 1e-6)
+            self.assertGreater(len({round(g, 3) for g in gaps}), 2)  # random, not one fixed gap
 
     def test_renewal_goes_through_its_own_exit(self):
         with tempfile.TemporaryDirectory() as tmp:

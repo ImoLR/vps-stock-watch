@@ -65,6 +65,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import signal
@@ -153,9 +154,11 @@ DEFAULTS: Dict[str, Any] = {
     "proxy": "",
     # Polls and menu checks keep >=4 s between pages; the few requests of one
     # order (add, configure, checkout page, submit) run closer together: the
-    # agreed snipe target only.
+    # agreed snipe target only. Gaps count from when the last page came back
+    # (as a person reading it before the next click); a [low, high] pair is a
+    # new random gap each time: order steps 1-2 s (user, 2026-12-10).
     "page_spacing_seconds": 4,
-    "order_spacing_seconds": 1.0,
+    "order_spacing_seconds": [1.0, 2.0],
     # A posted product link that still says 缺貨中 (BOIL's post can beat the
     # stock by a couple of seconds): opened again every second for this long,
     # if it may be a target (user, 2026-11-27).
@@ -172,8 +175,10 @@ DEFAULTS: Dict[str, Any] = {
     "quiet_hours": "",
     # cart.php sits behind a Cloudflare managed challenge (2026-11-27): a
     # plain Chromium passes it by itself (~15-25 s) and its cf_clearance,
-    # with the same user agent and IP, lets these HTTP sessions in. The cart
-    # page is looked at this often to keep it fresh.
+    # with the same user agent and IP, lets these HTTP sessions in. No
+    # logged-in cart check to keep it fresh any more (user, 2026-12-10: it
+    # was the main account's only daytime footprint); the cart is emptied
+    # right before a buy when it may hold something.
     "browser_profile": "data/boil_profile",
     "browser_port": 9294,
     "clearance_file": "data/boil_clearance.json",
@@ -182,13 +187,18 @@ DEFAULTS: Dict[str, Any] = {
     # and started again (urgent_retry_seconds later): 49 passes since 11-25
     # took 5-10 s (one 17 s), the stuck ones never passed (user, 2026-11-29).
     "urgent_clearance_timeout_seconds": 11,
-    "clearance_check_minutes": 30,
     # BOIL's clearance lasts 30 minutes (measured 2026-11-27: 6 min old ok,
-    # 30 and 36 min old challenged), so it is renewed before that: at this
-    # age normally, earlier while a sale may be near (alert window or links
-    # armed). About 50 Chromium runs a day, ~25 s each.
-    "clearance_renew_minutes": 27,
+    # 30 and 36 min old challenged), so it is renewed before that: at a new
+    # random age in this range each time normally (user, 2026-12-10: a fixed
+    # 27 min showed as clockwork in BOIL's Cloudflare events), earlier while a
+    # sale may be near (alert window or links armed). About 60 Chromium runs
+    # a day, ~25 s each.
+    "clearance_renew_minutes": [20, 26],
     "clearance_renew_near_sale_minutes": 20,
+    # When a sale may be near (an alert window opens or a link is armed),
+    # every exit gets a fresh clearance at once, so it lasts the ~10 min sale;
+    # one renewed less than this long ago is kept (user, 2026-12-10).
+    "presale_fresh_minutes": 3,
     # A clearance older than this is not used to buy (it ends at 30).
     "clearance_usable_minutes": 28,
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
@@ -295,6 +305,8 @@ class Exit:
         self.alerted = False
         self.next_try = float("-inf")     # monotonic: no renewal before this
         self.down_until = float("-inf")   # monotonic: tunnel down
+        self.renew_after: Optional[float] = None  # minutes: this one's random renewal age
+        self.fresh = False                # a sale may be near: renew it now
         try:
             saved = json.loads(path.read_text("utf-8"))
             self.ua, self.cookie, self.at = str(saved["ua"]), dict(saved["cookie"]), float(saved.get("at") or 0)
@@ -310,6 +322,13 @@ class Exit:
         tmp.write_text(json.dumps({"ua": self.ua, "cookie": self.cookie, "at": self.at}), "utf-8")
         os.chmod(tmp, 0o600)
         tmp.replace(self.path)
+
+
+def pick_seconds(value: Any) -> float:
+    """A number as it is, or a [low, high] pair as a random number in it."""
+    if isinstance(value, (list, tuple)):
+        return random.uniform(float(value[0]), float(value[-1]))
+    return float(value)
 
 
 def cart_is_empty(page_html: str) -> bool:
@@ -836,7 +855,7 @@ class BoilAutoBuyer:
         self.dropped: set = set()
         # ... or not at this price (tried again with a new promo code).
         self.price_dropped: set = set()
-        self.spacing = float(cfg["order_spacing_seconds"])
+        self.spacing: Any = cfg["order_spacing_seconds"]
         # Target cards waiting for stock in a public sale group: when each
         # was first seen (time.time()), and which ones each group shows now.
         self.presale_seen: Dict[str, float] = {}
@@ -848,7 +867,6 @@ class BoilAutoBuyer:
         self.last_login_check = float("-inf")
         self.blocked_until = float("-inf")
         self.direct_until = float("-inf")
-        self.last_cart_check = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
         self.quiet = False
         # The exits: refreshes always use the main one, a buy the first good one.
@@ -1004,15 +1022,27 @@ class BoilAutoBuyer:
         except TelegramError:
             LOG.exception("Telegram notification failed")
 
-    def request(self, method: str, url: str, spacing: Optional[float] = None,
-                public: bool = False, referer: Optional[str] = None, **kwargs: Any) -> requests.Response:
-        """One request, spaced from the last; a block page raises BlockedError.
-        ``public``: the logged-out session (refreshes); else the logged-in one."""
-        gap = float(self.cfg["page_spacing_seconds"] if spacing is None else spacing)
+    def pace(self, spacing: Any = None) -> None:
+        """Wait until ``spacing`` (default page_spacing_seconds; a [low, high]
+        pair: random) has passed since the last page came back."""
+        gap = pick_seconds(self.cfg["page_spacing_seconds"] if spacing is None else spacing)
         wait = gap - (time.monotonic() - self.last_page_at)
         if wait > 0:
             time.sleep(wait)
-        self.last_page_at = time.monotonic()
+
+    def request(self, method: str, url: str, spacing: Any = None,
+                public: bool = False, referer: Optional[str] = None, **kwargs: Any) -> requests.Response:
+        """One request, spaced from the last page (see ``pace``); a block page
+        raises BlockedError. ``public``: the logged-out session (refreshes);
+        else the logged-in one."""
+        self.pace(spacing)
+        try:
+            return self._request(method, url, public, referer, **kwargs)
+        finally:
+            self.last_page_at = time.monotonic()
+
+    def _request(self, method: str, url: str, public: bool, referer: Optional[str],
+                 **kwargs: Any) -> requests.Response:
         session = self.public_session if public else self.session
         kwargs.setdefault("timeout", self.timeout)
         headers = dict(kwargs.get("headers") or {})
@@ -1029,7 +1059,6 @@ class BoilAutoBuyer:
             # POST) is safe, through the next exit or once the main one passed.
             rounds += 1
             self.challenged(url, public, rounds)
-            self.last_page_at = time.monotonic()
             response = self._send(session, method, urljoin(self.base_url, url), **kwargs)
         if response.status_code in (403, 429) or is_challenge_page(response.text):
             raise BlockedError("HTTP %s for %s%s" % (response.status_code, url,
@@ -1190,6 +1219,7 @@ class BoilAutoBuyer:
             LOG.warning("Cloudflare's challenge not passed after %.0fs (exit %s)", time.monotonic() - now, exit_.name)
             return False
         exit_.ua, exit_.cookie, exit_.at, exit_.stale = ua, cookie, time.time(), False
+        exit_.renew_after = None  # a new random age for the next one
         if exit_.main:
             self._dress(self.public_session, exit_)
         if exit_ is self.exit:
@@ -1204,6 +1234,7 @@ class BoilAutoBuyer:
 
     def renew(self, exit_: Exit, urgent: bool = False) -> bool:
         """One renewal of ``exit_``; a failure sets when to try again."""
+        exit_.fresh = False  # tried once; a failure leaves the old one in use
         ok = self.refresh_clearance(exit_)
         if ok:
             if exit_.alerted:
@@ -1233,11 +1264,18 @@ class BoilAutoBuyer:
         if self.quiet or time.monotonic() < self.blocked_until:
             return None
         near = self.near_sale or bool(self.armed)
-        limit = float(self.cfg["clearance_renew_near_sale_minutes" if near else "clearance_renew_minutes"])
         now = time.monotonic()
         for exit_ in self.exits:
             if now < exit_.next_try or now < exit_.down_until:
                 continue
+            if exit_.fresh:
+                return exit_
+            if near:
+                limit = float(self.cfg["clearance_renew_near_sale_minutes"])
+            else:
+                if exit_.renew_after is None:
+                    exit_.renew_after = pick_seconds(self.cfg["clearance_renew_minutes"])
+                limit = exit_.renew_after
             age = exit_.age_minutes()
             if exit_.main and (exit_.stale or (age is not None and age > limit)):
                 return exit_
@@ -1259,15 +1297,21 @@ class BoilAutoBuyer:
             except Exception:
                 LOG.exception("clearance keeper failed")
 
-    def check_cart(self) -> None:
-        """Open the cart page (renewing the clearance if Cloudflare asks) and
-        empty it if anything is in it."""
-        self.cart_dirty = True
-        self.empty_cart()
-        self.last_cart_check = time.monotonic()
-        age = self.exit.age_minutes()
-        LOG.info("cart page ok (exit %s); clearance %s", self.exit.name,
-                 "%.0f min old" % age if age is not None else "not needed")
+    def presale_signal(self) -> None:
+        """A sale may be near (an alert window opened or a link was armed):
+        every exit gets a fresh clearance at once (the keeper renews them),
+        unless renewed less than presale_fresh_minutes ago, so it lasts the
+        whole sale. Background renewals still cover posts with no warning
+        (user, 2026-12-10)."""
+        keep = float(self.cfg["presale_fresh_minutes"])
+        names = []
+        for exit_ in self.exits:
+            age = exit_.age_minutes()
+            if exit_.stale or age is None or age >= keep:
+                exit_.fresh = True
+                exit_.next_try = min(exit_.next_try, time.monotonic())
+                names.append(exit_.name)
+        LOG.info("a sale may be near: fresh clearance for %s", ", ".join(names) or "none (all fresh)")
 
     # -- login -------------------------------------------------------------
     @staticmethod
@@ -1308,7 +1352,7 @@ class BoilAutoBuyer:
         never opens by itself.)"""
         if not self.cart_dirty:
             return  # emptied already, and nothing added since
-        spacing = float(self.cfg["order_spacing_seconds"])
+        spacing = self.cfg["order_spacing_seconds"]
         view = self.request("GET", "cart.php?a=view", spacing=spacing)
         if not cart_is_empty(view.text):
             form = empty_cart_form(view.text, view.url)
@@ -1317,8 +1361,8 @@ class BoilAutoBuyer:
             self.request("POST", form[0], spacing=spacing, referer=view.url, data=form[1])
         self.cart_dirty = False
 
-    def newest_invoice(self) -> Optional[int]:
-        response = self.request("GET", "clientarea.php?action=invoices")
+    def newest_invoice(self, spacing: Any = None) -> Optional[int]:
+        response = self.request("GET", "clientarea.php?action=invoices", spacing=spacing)
         ids = [int(value) for value in re.findall(r"viewinvoice\.php\?id=(\d+)", response.text)]
         return max(ids) if ids else None
 
@@ -1377,7 +1421,7 @@ class BoilAutoBuyer:
         its price. ``mode``: live, dry (stop before checkout) or tos (submit
         checkout without the TOS box: WHMCS refuses, no order). ``quiet``:
         misses are only logged, and pages keep the normal spacing."""
-        self.spacing = float(self.cfg["page_spacing_seconds" if quiet else "order_spacing_seconds"])
+        self.spacing = self.cfg["page_spacing_seconds" if quiet else "order_spacing_seconds"]
         response = self.add_to_cart(pid, referer)
         if response is None:
             return OrderResult.WAIT
@@ -1496,9 +1540,10 @@ class BoilAutoBuyer:
         if cached is not None and time.monotonic() - cached[1] <= float(self.cfg["invoice_cache_seconds"]):
             known = cached[0]  # read while warming up for this burst
         else:
-            known = self.newest_invoice()
+            known = self.newest_invoice(self.spacing)
         self.known_invoice = None
         self.beat(state="ordering", detail="正在下单 %s" % name)
+        self.pace(self.spacing)  # the submit waits like any other step
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         alerted = False
         started = time.monotonic()
@@ -1734,7 +1779,7 @@ class BoilAutoBuyer:
     def pay_with_credit(self, invoice_url: str) -> str:
         """Best effort: WHMCS invoices offer "apply credit" when there is a balance."""
         try:
-            page = self.request("GET", invoice_url, spacing=float(self.cfg["order_spacing_seconds"]))
+            page = self.request("GET", invoice_url, spacing=self.cfg["order_spacing_seconds"])
             soup = BeautifulSoup(page.text, "lxml")
             field = soup.select_one('form input[name="applycredit"]')
             if field is None:
@@ -1746,7 +1791,7 @@ class BoilAutoBuyer:
                 if str(node.get("type") or "").lower() not in ("checkbox", "radio") or node.has_attr("checked")
             }
             action = urljoin(invoice_url, str(form.get("action") or invoice_url))
-            self.request("POST", action, spacing=float(self.cfg["order_spacing_seconds"]), referer=page.url, data=data)
+            self.request("POST", action, spacing=self.cfg["order_spacing_seconds"], referer=page.url, data=data)
             return "已提交“使用余额付款”"
         except Exception as exc:  # incl. BlockedError: the user must still hear about it
             LOG.exception("applying credit to %s failed", invoice_url)
@@ -1806,7 +1851,7 @@ class BoilAutoBuyer:
                     continue
                 if not opened:
                     # Buy line: open the group logged in, then click the card.
-                    self.request("GET", url, spacing=float(self.cfg["order_spacing_seconds"]))
+                    self.request("GET", url, spacing=self.cfg["order_spacing_seconds"])
                     opened = True
                 result = self.order(key, quiet=quiet, referer=url)
                 if result == OrderResult.BOUGHT:
@@ -1970,14 +2015,14 @@ class BoilAutoBuyer:
             if due and any(self.armed[url]["public"] for url in due) and (
                     since_check > 600 or (burst_open and since_check > fresh)):
                 # Warm up: be logged in with an empty cart before the first order
-                # (and again as each burst starts).
+                # (and again as each burst starts). The cart is opened only if it
+                # may hold something (user, 2026-12-10: no regular cart checks).
                 self.pick_exit()
                 if not self.check_login():
                     for entry in self.armed.values():
                         entry["next"] = time.monotonic() + 300
                     return False
-                if self.cart_dirty or time.monotonic() - self.last_cart_check > 300:
-                    self.check_cart()
+                self.empty_cart()
             if burst_open and (self.known_invoice is None or time.monotonic() - self.known_invoice[1] > fresh):
                 # The checkout won't have to read this during the burst.
                 self.known_invoice = (self.newest_invoice(), time.monotonic())
@@ -2122,6 +2167,7 @@ class BoilAutoBuyer:
             if not self.quiet:
                 self.quiet = True
                 self.armed.clear()
+                self.near_sale = False  # a window still open at the end is a new signal
                 LOG.info("quiet hours %s (Taiwan): no BOIL requests until they end", spec)
             for trigger in take_triggers(self.trigger_dir):
                 source = str(trigger.get("source"))
@@ -2150,7 +2196,6 @@ class BoilAutoBuyer:
             except Exception:
                 LOG.exception("login check (%s) failed", why)
         self.quiet = False
-        self.last_cart_check = time.monotonic()  # the renewal just opened the cart
         self.notify(ready_text("BOIL", why, [("Cloudflare 通行证", renewed), ("登录", login)], self.ready_state()))
 
     def ready_state(self) -> str:
@@ -2206,7 +2251,10 @@ class BoilAutoBuyer:
                     else:
                         LOG.info("trigger from %s arms nothing: %s", trigger.get("source"), trigger.get("urls"))
                 # The keeper renews the clearances (backups too while this is set).
-                self.near_sale = bool(self.armed) or alert_every(str(self.cfg["alert_file"])) is not None
+                near = bool(self.armed) or alert_every(str(self.cfg["alert_file"])) is not None
+                if near and not self.near_sale:
+                    self.presale_signal()
+                self.near_sale = near
                 if self.armed:
                     if self.poll_armed():
                         continue
@@ -2218,20 +2266,6 @@ class BoilAutoBuyer:
                         self.blocked(exc)
                     except Exception:
                         LOG.exception("login check failed")
-                elif (time.monotonic() - self.last_cart_check >= float(self.cfg["clearance_check_minutes"]) * 60
-                      and time.monotonic() >= self.blocked_until):
-                    # Keeps Cloudflare's clearance fresh, so a buy never waits for Chromium.
-                    try:
-                        self.pick_exit()
-                        self.check_cart()
-                    except BlockedError as exc:
-                        self.blocked(exc)
-                    except ChallengeError as exc:
-                        LOG.warning("cart check: %s (the keeper renews it)", exc)
-                        self.last_cart_check = time.monotonic()
-                    except Exception:
-                        LOG.exception("cart check failed")
-                        self.last_cart_check = time.monotonic()
                 self.beat(state="watching", detail=self.idle_detail())
                 # Triggers are looked for more often while a sale may be near.
                 time.sleep(0.2 if self.rushing() or alert_every(str(self.cfg["alert_file"])) else 1)
