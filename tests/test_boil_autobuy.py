@@ -371,7 +371,7 @@ class FakeSite:
             page = self.promo[1] if self.promo_applied else self.checkout
             return resp(page, BASE + "cart.php?a=checkout")
         if "action=invoices" in url:
-            return resp("".join('<a href="viewinvoice.php?id=%d">' % i for i in self.invoices))
+            return resp('<a href="logout.php">登出</a>' + "".join('<a href="viewinvoice.php?id=%d">' % i for i in self.invoices))
         if "viewinvoice.php" in url:
             return resp(invoice_page(self.invoice_status), url)
         if "action=services" in url:
@@ -551,6 +551,26 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(buyer.attempt(BASE + "store/festive-offer"), ba.OrderResult.BOUGHT)
             self.assertEqual(buyer.sale_keys, {"luckybox"})
             self.assertIn("luckybox", buyer.done)
+
+    def test_invoice_list_read_ahead_keeps_it_out_of_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.buyer(tmp, site)
+            buyer.cart_dirty = False
+            with patch.object(ba.requests.Session, "request",
+                              side_effect=lambda method, url, **kwargs: site.request(method, url, **kwargs)):
+                buyer.preread_invoice()
+                buyer.invoice_reader.join(5)
+            self.assertEqual(buyer.known_invoice[0], 70)
+            buyer.preread_invoice()  # fresh: no second read
+            self.assertFalse(buyer.invoice_reader.is_alive())
+            site.calls.clear()
+            self.assertEqual(buyer.order(BASE + "store/festive-offer/product-540"), ba.OrderResult.BOUGHT)
+            submit = site.calls.index(("POST", BASE + "cart.php?a=checkout"))
+            self.assertTrue(any("a=checkout" in url for _, url in site.calls[:submit]))
+            self.assertFalse(any("action=invoices" in url for _, url in site.calls[:submit]))
+            # The new invoice is remembered for the next order of the same sale.
+            self.assertEqual(buyer.known_invoice[0], 71)
 
     def test_second_account_has_its_own_files_and_label(self):
         with tempfile.TemporaryDirectory() as tmp:

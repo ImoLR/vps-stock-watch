@@ -941,6 +941,8 @@ class BoilAutoBuyer:
         self.presale: Dict[str, List[str]] = {}
         # (newest invoice id, when read) from a burst warm-up.
         self.known_invoice: Optional[Tuple[Optional[int], float]] = None
+        self.invoice_reader: Optional[threading.Thread] = None
+        self.invoice_read_at = float("-inf")
         self.cart_dirty = True
         self.last_page_at = float("-inf")
         self.last_login_check = float("-inf")
@@ -2098,11 +2100,49 @@ class BoilAutoBuyer:
         LOG.info("%s: sale sells %s; leaves $%.0f for SeedNet", target["key"], sorted(keys) or "-", reserve)
         return reserve
 
+    def preread_invoice(self) -> None:
+        """While a sale may be near: the account's newest invoice id is read
+        ahead, in the background (a copy of the logged-in session), so the
+        checkout need not read it between the checkout page and 完成訂購 (it
+        tells the new invoice apart; ~2 s, user 2026-12-11). Kept
+        invoice_cache_seconds; tried at most once a minute."""
+        now = time.monotonic()
+        cached = self.known_invoice
+        if (now - self.invoice_read_at < 60 or now < self.blocked_until
+                or (self.invoice_reader is not None and self.invoice_reader.is_alive())
+                or (cached is not None and now - cached[1] <= float(self.cfg["invoice_cache_seconds"]) - 60)):
+            return
+        self.invoice_read_at = now
+        session = self._new_session()
+        self._dress(session, self.exit)
+        for cookie in self.session.cookies:
+            if cookie.name != "cf_clearance":
+                session.cookies.set_cookie(cookie)
+        url = urljoin(self.base_url, "clientarea.php?action=invoices")
+
+        def read() -> None:
+            try:
+                response = session.get(url, timeout=self.timeout)
+                if response.status_code != 200 or cf_challenge(response) or not self.logged_in(response.text):
+                    LOG.info("invoice list not read ahead (HTTP %s); the checkout reads it", response.status_code)
+                    return
+                ids = [int(value) for value in re.findall(r"viewinvoice\.php\?id=(\d+)", response.text)]
+                self.known_invoice = (max(ids) if ids else None, time.monotonic())
+                LOG.info("newest invoice read ahead: %s", self.known_invoice[0])
+            except Exception:
+                LOG.exception("cannot read the invoice list ahead")
+
+        self.invoice_reader = threading.Thread(target=read, name="invoice-ahead", daemon=True)
+        self.invoice_reader.start()
+
     def checkout(self, pid: str, name: str, cycle_label: str, form: Dict[str, str],
                  total: float, balance: Optional[float], target: Dict[str, Any]) -> str:
+        reader = self.invoice_reader
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=5)  # started with the sale signal, ~9 s ago
         cached = self.known_invoice
         if cached is not None and time.monotonic() - cached[1] <= float(self.cfg["invoice_cache_seconds"]):
-            known = cached[0]  # read while warming up for this burst
+            known = cached[0]  # read ahead (sale signal, or a burst's warm-up)
         else:
             known = self.newest_invoice(self.spacing)
         self.known_invoice = None
@@ -2160,6 +2200,8 @@ class BoilAutoBuyer:
         if invoice is None:
             why = "结账后没有找到新账单（%s）" % (response.url if response is not None else "请求没有回应")
             return self.order_failed(pid, name, why)
+        # The next order of this sale (the box after SeedNet) needs no read.
+        self.known_invoice = (int(invoice), time.monotonic())
         self.cart_dirty = False
         return self.record_order(pid, name, cycle_label, invoice, total, balance, target)
 
@@ -2842,6 +2884,8 @@ class BoilAutoBuyer:
                 self.near_sale = near
                 if self.buy_chrome is not None and not near:
                     self.stop_buy_browser()
+                if near:
+                    self.preread_invoice()
                 self.go_home()
                 if self.armed:
                     if self.poll_armed():
