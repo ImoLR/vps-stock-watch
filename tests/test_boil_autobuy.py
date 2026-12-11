@@ -1077,6 +1077,43 @@ class BuyerTest(unittest.TestCase):
             # No logged-in cart (or any) page while idle (user, 2026-12-10).
             self.assertEqual(site.calls, [])
 
+    def test_dormant_buyer_sleeps_until_a_sale_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.buyer(tmp, site)
+            buyer.cfg["dormant"] = True
+            buyer.quiet_step = mock.Mock(return_value=False)
+            buyer.keep_clearances = mock.Mock()
+            buyer.refresh_clearance = mock.Mock(return_value=True)
+
+            def check_login():
+                buyer.last_login_check = time.monotonic()
+                return True
+            buyer.check_login = mock.Mock(side_effect=check_login)
+            loops = []
+
+            def sleep(seconds):
+                loops.append(seconds)
+                if len(loops) == 3:  # a while asleep, then an alert window opens
+                    self.assertEqual(buyer.due_renewal(), None)  # no routine renewal, however old
+                    ba.open_alert(buyer.cfg["alert_file"], "announce", 20, 3)
+                if len(loops) >= 5:
+                    buyer.stopping = True
+
+            with patch.object(ba.time, "sleep", side_effect=sleep), patch.object(buyer.switch, "startup"), \
+                    patch.object(buyer, "preread_invoice"):
+                buyer.run()
+            # Started: told on TG, nothing sent to BOIL (user, 2026-12-11).
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("休眠", buyer.sent[0])
+            self.assertEqual(site.calls, [])
+            buyer.refresh_clearance.assert_not_called()
+            # Woken by the window: logged in once, the exits are due a renewal.
+            buyer.check_login.assert_called_once_with()
+            self.assertFalse(buyer.wake_login)
+            self.assertTrue(buyer.near_sale)
+            self.assertIs(buyer.due_renewal(), buyer.main_exit)
+
     def test_order_steps_wait_a_random_1_to_2_s_after_each_page(self):
         with tempfile.TemporaryDirectory() as tmp:
             site = FakeSite()

@@ -282,6 +282,11 @@ boil_autobuy:
       order_mode: browser
       proxy: socks5://127.0.0.1:1091
       exit_name: pqstw
+      # Asleep until a sale signal (user, 2026-12-11): B sends nothing to BOIL
+      # day to day (no renewals, no 09:05 or start-up login check); only A's
+      # HK99U renews every 20-26 min. An alert window or an armed link wakes
+      # it: renew, log in, buy as usual.
+      dormant: true
       backup_exits:
         - {name: tw61, proxy: "socks5://127.0.0.1:1092"}
 

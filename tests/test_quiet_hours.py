@@ -126,6 +126,24 @@ class BuyerQuietHoursTest(unittest.TestCase):
             self.assertIn("待命", buyer.sent[0])
             self.assertIn("不下测试单", buyer.sent[0])
 
+    def test_dormant_buyer_does_nothing_when_the_quiet_hours_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.buyer(tmp, site)
+            buyer.cfg["quiet_hours"] = "00:05-09:05"
+            buyer.cfg["dormant"] = True
+            buyer.refresh_clearance = mock.Mock(return_value=True)
+            buyer.check_login = mock.Mock(return_value=True)
+            with patch.object(ba, "in_quiet_hours", return_value=True):
+                buyer.quiet_step()
+            with patch.object(ba, "in_quiet_hours", return_value=False):
+                self.assertFalse(buyer.quiet_step())
+            buyer.refresh_clearance.assert_not_called()
+            buyer.check_login.assert_not_called()
+            self.assertFalse(buyer.quiet)
+            self.assertEqual(buyer.sent, [])  # no 09:05 TG either (user, 2026-12-11)
+            self.assertEqual(site.calls, [])
+
     def test_failed_login_after_the_quiet_hours_is_told(self):
         with tempfile.TemporaryDirectory() as tmp:
             buyer = self.buyer(tmp, FakeSite())

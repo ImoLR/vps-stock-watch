@@ -95,6 +95,12 @@ README 的“抢购程序：重新开抢与踩过的坑”一节。
 2. **同一个 UA**：Chrome 实际发的是简化过的 `Chrome/<主版本>.0.0.0`，要从页面里读 `navigator.userAgent`，不能自己编。换机器时要装同一个 Chromium 版本（Playwright 同一个 build），旧通行证才能接着用（2026-11-28 搬机器时验证过）。
 3. **没过期**：续之前先删掉 profile 里旧的 `cf_clearance`，否则 Cloudflare 直接放行，「续」到的还是那张旧的，到点照样失效（2026-11-27 踩过）。
 4. **出口 IP 换了**：通行证跟着作废。TCS SeedNet 每天 04:00 换 IP，所以 BOIL 夜里干脆暂停（见 §4b），早上重新认证。
+5. **只走 IPv4**（用户 2026-12-11）：`ssh -D` 隧道是**远端** sshd 自己解析目标域名，系统默认 IPv6 优先，所以有 IPv6 的出口机
+   连 BOIL / Cloudflare 走的是 IPv6，机器上设的「强制 IPv4 出站」（FLVX 那层）管不到 sshd。12-11 发现除 TCS 外所有出口都在走
+   IPv6；B 号的 PQS IPv6 从 21:55 起一直卡在「Verifying…」转圈（60 秒超时），同一台的 IPv4 两次都 11 秒过。
+   做法：出口机 `/etc/gai.conf` 加一行 `precedence ::ffff:0:0/96 100`（只改优先顺序，不关 IPv6），重启本地隧道；
+   新出口上线后用 `curl -x socks5h://127.0.0.1:端口 https://cloud.boil.network/cdn-cgi/trace` 确认 `ip=` 是 IPv4。
+   网卡上只有内网 IPv4（10.x / 192.168.x）不代表是共享 NAT：外面能直接 SSH 进这个公网 IP，就是一对一映射的独立 IPv4。
 
 **还没验证过的风险**：活动中途商家调高验证等级（BOIL 在 2026-11-27 黑五当天加过一次验证），旧通行证可能不认。程序会先重新认证一次，还不行就停 60 分钟，并把链接发给用户手动买。
 

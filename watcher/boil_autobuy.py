@@ -229,6 +229,12 @@ DEFAULTS: Dict[str, Any] = {
     # (kept, nothing new) or challenges it (passed: a new one). So the one in
     # hand is never thrown away for a try that might get stuck (user, 2026-12-11).
     "presale_check_remaining_minutes": 15,
+    # Asleep until a sale signal (user, 2026-12-11, account B): no BOIL
+    # request at all while nothing is near (no renewal or login check at the
+    # start or at the end of the quiet hours, no routine renewals or login
+    # checks). A sale signal (alert window opened or a link armed) wakes it:
+    # every exit is renewed and the login checked, as for an awake buyer.
+    "dormant": False,
     # The main exit's name in logs and Telegram (``proxy`` is its tunnel).
     "exit_name": "main",
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
@@ -946,6 +952,7 @@ class BoilAutoBuyer:
         self.cart_dirty = True
         self.last_page_at = float("-inf")
         self.last_login_check = float("-inf")
+        self.wake_login, self.wake_login_next = False, float("-inf")  # dormant: log in once woken
         self.blocked_until = float("-inf")
         self.direct_until = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
@@ -1511,6 +1518,8 @@ class BoilAutoBuyer:
         if self.quiet or time.monotonic() < self.blocked_until:
             return None
         near = self.near_sale or bool(self.armed)
+        if self.cfg["dormant"] and not near:
+            return None
         now = time.monotonic()
         for exit_ in self.exits:
             if now < exit_.next_try or now < max(exit_.down_until, exit_.blocked_until):
@@ -1560,6 +1569,8 @@ class BoilAutoBuyer:
             exit_.fresh = "check" if keep else "renew"
             exit_.next_try = min(exit_.next_try, time.monotonic())
         LOG.info("a sale may be near: %s", ", ".join("%s %s" % (e.fresh, e.name) for e in self.exits))
+        if self.cfg["dormant"]:
+            self.wake_login, self.wake_login_next = True, time.monotonic()  # woken: log in too
         if self.browser_mode:
             try:
                 self.buy_browser()  # started now, not at the first order step (no request yet)
@@ -1597,6 +1608,22 @@ class BoilAutoBuyer:
         ok = self.ensure_login()
         self.beat(login_ok=ok, login_checked_at=_now_iso())
         return ok
+
+    def wake_up_login(self) -> None:
+        """A dormant buyer woken by a sale signal: check the login (and log in)
+        before anything else needs it; tried again every 30 s until it works."""
+        ok = False
+        try:
+            ok = self.check_login()
+        except BlockedError as exc:
+            self.blocked(exc)
+        except Exception:
+            LOG.exception("login check after waking up failed")
+        if ok:
+            self.wake_login = False
+            LOG.info("woken up by a sale signal: logged in")
+        else:
+            self.wake_login_next = time.monotonic() + 30
 
     def empty_cart(self) -> None:
         """Empty the cart the way its page does: open cart.php?a=view and, if
@@ -2809,7 +2836,15 @@ class BoilAutoBuyer:
     def get_ready(self, why: str) -> None:
         """Renew the main exit's clearance and check the login, then say on
         TG how it went (after a start and when the quiet hours end; user,
-        2026-11-29). Nothing is ordered for it."""
+        2026-11-29). Nothing is ordered for it. A dormant buyer sends nothing
+        to BOIL: it only says on TG that it started."""
+        if self.cfg["dormant"]:
+            self.quiet = False
+            if why == "已启动":
+                self.notify(self.dormant_text())
+            else:
+                LOG.info("%s: dormant, nothing renewed or checked", why)
+            return
         renewed = login = None
         if time.monotonic() >= self.blocked_until:
             try:
@@ -2823,6 +2858,11 @@ class BoilAutoBuyer:
         self.quiet = False
         self.notify(ready_text("BOIL", why, [("Cloudflare 通行证（%s）" % self.main_exit.name, renewed), ("登录", login)],
                                self.ready_state()))
+
+    def dormant_text(self) -> str:
+        return ("✅ <b>BOIL 抢购：已启动（休眠）</b>\n平时不访问 BOIL：不续 Cloudflare 通行证、不查登录。"
+                "有预兆（提醒窗口）或开抢链接时唤醒：先续通行证、登录，再照常抢。\n%s"
+                % html.escape(self.ready_state()))
 
     def ready_state(self) -> str:
         if self.switch.control.paused():
@@ -2839,8 +2879,9 @@ class BoilAutoBuyer:
         login_every = float(self.cfg["login_check_hours"]) * 3600
         # Started in the quiet hours: the keeper must know before its first look.
         if self.quiet_step():
-            self.notify(ready_text("BOIL", "已启动", [], "夜间暂停中（台湾时间 %s）：不访问 BOIL，结束时续通行证、"
-                                                       "查登录后再报一次" % self.cfg["quiet_hours"]))
+            self.notify(self.dormant_text() if self.cfg["dormant"] else ready_text(
+                "BOIL", "已启动", [], "夜间暂停中（台湾时间 %s）：不访问 BOIL，结束时续通行证、"
+                                     "查登录后再报一次" % self.cfg["quiet_hours"]))
         elif self.switch.control.paused():
             self.notify(ready_text("BOIL", "已启动", [], self.ready_state()))
         else:
@@ -2884,13 +2925,16 @@ class BoilAutoBuyer:
                 self.near_sale = near
                 if self.buy_chrome is not None and not near:
                     self.stop_buy_browser()
+                if near and self.wake_login and time.monotonic() >= max(self.wake_login_next, self.blocked_until):
+                    self.wake_up_login()
                 if near:
                     self.preread_invoice()
                 self.go_home()
                 if self.armed:
                     if self.poll_armed():
                         continue
-                elif (time.monotonic() - self.last_login_check >= login_every
+                elif ((near or not self.cfg["dormant"])
+                      and time.monotonic() - self.last_login_check >= login_every
                       and time.monotonic() >= self.blocked_until):
                     try:
                         self.check_login()

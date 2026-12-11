@@ -1018,6 +1018,9 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
 - **主账号的出口（2026-12-11 起，用户）**：平时走 HK99U（BOIL 的 Hyper HKT，动态 IP，`boil-exit-hk99u.service` → :1089），
   备用是 158（BOIL 的蛇年 HiNet，动态 IP，`boil-exit-158.service` → :1090）。两条隧道用 newbox104 上的
   `id_ed25519_boil_main`（用户要求不加限制），两台的 fail2ban 白名单都加了 newbox104。158 平时完全不碰，有预兆时才拿通行证。
+  - **所有买家出口只走 IPv4（2026-12-11 起，用户）**：HK99U、158、PQS 的 `/etc/gai.conf` 都加了
+    `precedence ::ffff:0:0/96 100`（备份 `.bak-20261211-ipv4`），之前 BOIL 看到的都是它们的 IPv6。探测组不改（活动页没有验证）。
+    原因和检查方法见 `docs/autobuy-lessons.md` §4a 第 5 条。
   - 有预兆时：HK99U 的通行证还剩 ≥ 15 分钟（`presale_check_remaining_minutes`）就**不删**，带着它打开一次购物车页：
     Cloudflare 还认就照用（到期时间不变），要求验证就过一次换新的；剩不到 15 分钟才删掉重拿。158 每次都重拿。
   - HK99U 被 BOIL 拦（HTTP 403/429/拦截页，或浏览器续约时打开的是拦截页）或隧道断了：主账号（连刷新）马上改走 158，
@@ -1031,12 +1034,17 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   `boil-autobuy-b.service` = `--account b`，配置是 `boil_autobuy.accounts.b` 叠在主配置上（自己的登录文件
   `data/boil_b_account.env`（不进 git）、cookie、标记、优惠码、触发队列、浏览器 profile / 端口 9296、通行证文件）。
   TG 每条消息前面标 `[A号]` / `[B号]`，/autobuy 菜单里是两个抢购程序（boil、boil_b）。
-  - 出口：平时走 PQS TW（`boil-exit-pqstw.service` → :1091，HiNet；BOIL 看到的是它的 IPv6，和 HK99U / 158 一样）。
+  - 出口：平时走 PQS TW（`boil-exit-pqstw.service` → :1091，HiNet）。
     PQS 是线上 FLVX 落地机，所以 key（`id_ed25519_boil_b`）限制成只能连 `cloud.boil.network:443` 和
     `challenges.cloudflare.com:443`（Chromium 过验证要用第二个，少了它浏览器过不了）。备用是朋友订阅里的
     61.61.100.10（AS9919 桃园，TW-4789 → :1092，同 IP 的 TW-4876 → :1093 手动备用），`boil-exit-tw61.service`（xray，
     配置 `/etc/boil-exit-tw61/config.json`，0600，含订阅 UUID，不进 git）。
   - 触发扇出：TG 中继和 boilcloud_sale 的 `autobuy_trigger_dir` 是列表，每个触发给每个账号的队列各放一份（抢购程序读完就删）。
+  - **休眠（2026-12-12 起，用户；以后加的账号也一样）**：`dormant: true`。平时对 BOIL 一个请求都不发：不续通行证、
+    不查登录，启动时和 09:05 夜间暂停结束时也不续不查（启动只发一条「已启动（休眠）」TG，09:05 不发）。只有 A 号的 HK99U
+    每 20–26 分钟续一次（这么多账号都定时续不像人）。有预兆（警戒窗口）或开抢链接（TG / 活动页，扇出给每个账号）就唤醒：
+    先给每个出口续通行证、登录（失败 30 秒后再试），然后照常抢。代价：唤醒时现过一次验证（约 10–15 秒）；
+    没预兆直接开抢的情况用户接受（探测组和 BOIL 的群都盯着）。
 - **盲盒（2026-12-11 起，用户，两个账号都买）**：第三个目标 `luckybox`（盲盒 / lucky box / 福袋），每个账号一份（每人限購一份）。
   不看动态 IP、NAT，没有价格上限（不一定还是 $111），任意周期挑今日总价最便宜的；余额要全额付清；`max_total` 480 照样管。
   活动页上出现盲盒卡也会唤醒抢购程序。
