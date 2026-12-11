@@ -490,14 +490,32 @@ def ipv4_dynamic(text: str, dynamic_words: Iterable[str], static_words: Iterable
     return dynamic and not static
 
 
+def target_named(text: str, target: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
+    """``text`` names ``target`` and none of its excluded words (a target may
+    bring its own ``name_exclude``: the blind box has none)."""
+    return text_matches(text, target["include"], target.get("name_exclude", cfg["name_exclude"]))
+
+
 def match_target(text: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The first target whose words ``text`` names, if its IPv4 is dynamic and it is clean."""
-    if cfg.get("ipv4_rule", True) and not ipv4_dynamic(text, cfg["require_words"], cfg["static_words"]):
-        return None
+    """The first target whose words ``text`` names, if it is clean and its
+    IPv4 is dynamic (unless the target says ``ipv4_rule: false``)."""
+    dynamic = None
     for target in cfg["targets"]:
-        if text_matches(text, target["include"], cfg["name_exclude"]):
-            return target
+        if not target_named(text, target, cfg):
+            continue
+        if cfg.get("ipv4_rule", True) and target.get("ipv4_rule", True):
+            if dynamic is None:
+                dynamic = ipv4_dynamic(text, cfg["require_words"], cfg["static_words"])
+            if not dynamic:
+                continue
+        return target
     return None
+
+
+def month_cap(target: Dict[str, Any], key: str) -> float:
+    """A target's per-month cap; none set (the blind box) = no cap."""
+    value = target.get(key)
+    return float("inf") if value is None else float(value)
 
 
 def target_words(cfg: Dict[str, Any]) -> List[str]:
@@ -522,17 +540,21 @@ def plan_cycles(cycles: Dict[str, str], target: Dict[str, Any], short_cycles: It
     Annual-only (annually and no short cycle): only annually, at the
     annual-only cap. Otherwise any cycle at the other cap, cheapest per month
     first (a tie goes to the longer cycle). Without a promo code a cycle
-    whose listed price is over the cap is not tried.
+    whose listed price is over the cap is not tried. ``by_total`` (the blind
+    box): any cycle, cheapest total first.
     """
     prices = cycle_prices(cycles)
-    if "annually" in prices and not any(value in cycles for value in short_cycles):
-        rule, cap, pool = "只有年付", float(target["annual_only_month"]), ["annually"]
+    if target.get("by_total"):
+        rule, cap, pool = "任意周期", month_cap(target, "any_cycle_month"), list(prices)
+    elif "annually" in prices and not any(value in cycles for value in short_cycles):
+        rule, cap, pool = "只有年付", month_cap(target, "annual_only_month"), ["annually"]
     else:
-        rule, cap, pool = "多周期", float(target["any_cycle_month"]), list(prices)
-    ranked = sorted(
-        ((value, prices[value] / CYCLE_MONTHS[value]) for value in pool if value in prices),
-        key=lambda item: (round(item[1], 4), -CYCLE_MONTHS[item[0]]),
-    )
+        rule, cap, pool = "多周期", month_cap(target, "any_cycle_month"), list(prices)
+    if target.get("by_total"):
+        order = lambda item: (round(prices[item[0]], 2), CYCLE_MONTHS[item[0]])  # noqa: E731
+    else:
+        order = lambda item: (round(item[1], 4), -CYCLE_MONTHS[item[0]])  # noqa: E731
+    ranked = sorted(((value, prices[value] / CYCLE_MONTHS[value]) for value in pool if value in prices), key=order)
     if not promo:
         ranked = [item for item in ranked if item[1] <= cap + 0.005]
     return rule, cap, ranked
@@ -838,6 +860,16 @@ class BoilAutoBuyer:
     def __init__(self, config: Dict[str, Any], args: argparse.Namespace):
         cfg = dict(DEFAULTS)
         cfg.update(config.get("boil_autobuy") or {})
+        # Another BOIL account (user, 2026-12-11): ``--account b`` runs the
+        # same rules with boil_autobuy.accounts.b laid over them (its own
+        # login, files, exits, browser port and trigger queue).
+        accounts = cfg.pop("accounts", None) or {}
+        account = str(getattr(args, "account", None) or "")
+        if account:
+            if account not in accounts:
+                raise SystemExit("no boil_autobuy.accounts.%s in the config" % account)
+            cfg.update(accounts[account] or {})
+        self.name = "%s_%s" % (NAME, account) if account else NAME
         self.cfg = cfg
         self.args = args
         self.base_url = str(cfg["base_url"])
@@ -927,15 +959,16 @@ class BoilAutoBuyer:
                             or getattr(args, "check_exits", False))
         self.heartbeat = Heartbeat(
             STATUS_DIR,
-            NAME,
-            "BOIL SeedNet / 日本美國",
-            "动态 IPv4（写明動態且不是 IPv6 的，IPv4 不能写静态；非 NAT/CGNAT/盲盒）各买一台：%s；按今日总价折合每月，"
-            "有官方优惠码就用，余额付款" % "；".join(
-                "%s 只有年付 ≤ $%g/月、多周期 ≤ $%g/月" % (t["label"], t["annual_only_month"], t["any_cycle_month"])
+            self.name,
+            "%s %s" % (self.site_label(), " / ".join(str(t["label"]) for t in self.targets)),
+            "各买一台（每个账号）：%s；有官方优惠码就用，余额付款" % "；".join(
+                "%s 任意周期挑今日总价最便宜的，不看动态 IP / NAT，余额要全额付清" % t["label"] if t.get("by_total")
+                else "%s 动态 IPv4（非 NAT/CGNAT/盲盒）只有年付 ≤ $%g/月、多周期 ≤ $%g/月"
+                % (t["label"], t["annual_only_month"], t["any_cycle_month"])
                 for t in self.targets),
             float(cfg["fast_poll_seconds"]),
         )
-        self.switch = Switch(Control(STATUS_DIR, NAME), self.marker_path, self.beat)
+        self.switch = Switch(Control(STATUS_DIR, self.name), self.marker_path, self.beat)
 
     # -- plumbing ----------------------------------------------------------
     def _new_session(self) -> requests.Session:
@@ -1144,7 +1177,16 @@ class BoilAutoBuyer:
                 or getattr(self.args, "tos_probe_url", None) or getattr(self.args, "check_exits", False)):
             self.heartbeat.update(**values)
 
+    def site_label(self) -> str:
+        """"BOIL" in the bot's buyer list, with the account's label."""
+        label = str(self.cfg.get("label") or "")
+        return "BOIL·%s" % label if label else "BOIL"
+
     def notify(self, text: str) -> None:
+        label = str(self.cfg.get("label") or "")
+        if label:
+            # Which account: every message names it (two buyers send alike).
+            text = "[%s] %s" % (html.escape(label), text)
         LOG.info("notify: %s", text.replace("\n", " | "))
         if self.telegram is None:
             return
@@ -1546,9 +1588,11 @@ class BoilAutoBuyer:
         key = "price:%s" % pid
         if not quiet and key not in self.notified:
             self.notified.add(key)
+            limit = ("折合每月要 ≤ $%g" % cap if cap != float("inf")
+                     else "今日总价要 ≤ $%g" % self.max_total)
             self.notify(
-                "💸 <b>BOIL 抢购：%s 价格不符，没有下单</b>\n%s · %s：折合每月要 ≤ $%g\n%s\n%s"
-                % (html.escape(name), html.escape(target["label"]), rule, cap, html.escape(why),
+                "💸 <b>BOIL 抢购：%s 价格不符，没有下单</b>\n%s · %s：%s\n%s\n%s"
+                % (html.escape(name), html.escape(target["label"]), rule, limit, html.escape(why),
                    html.escape(cart_link(self.base_url, pid)))
             )
         self.price_dropped.add(pid)
@@ -1673,8 +1717,9 @@ class BoilAutoBuyer:
                         "充值后程序会自己再试。\n%s"
                         % (html.escape(name), html.escape(target["label"]), html.escape(label), total, per_month,
                            "$%.2f" % balance if balance is not None else "读不到",
-                           ("日美要余额全额付清，而且付完还要留 $%.0f 给 SeedNet。" % reserve if reserve else
-                            "日美要余额全额付清才买。") if target.get("need_balance") else "",
+                           ("%s要余额全额付清，而且付完还要留 $%.0f 给 SeedNet。" % (target["label"], reserve)
+                            if reserve else "%s要余额全额付清才买。" % target["label"])
+                           if target.get("need_balance") else "",
                            html.escape(cart_link(self.base_url, pid)))
                     )
                 self.empty_cart()
@@ -2298,7 +2343,7 @@ class BoilAutoBuyer:
         target at all (the configure page decides once it has stock)."""
         left = [target for target in self.targets if target["key"] not in self.done]
         texts = [str(text) for text in entry.get("texts") or [] if text]
-        if any(text_matches(text, target["include"], self.cfg["name_exclude"]) for text in texts for target in left):
+        if any(target_named(text, target, self.cfg) for text in texts for target in left):
             return True
         kind, value = classify_url(url, self.base_url)
         if kind == "product":
@@ -2514,6 +2559,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument("--account", help="another BOIL account: boil_autobuy.accounts.<name> over the main settings")
     parser.add_argument("--check-login", action="store_true", help="log in once (if needed) and exit")
     parser.add_argument("--dry-run-url", help="run the order flow on this PUBLIC product up to the checkout page, then empty the cart")
     parser.add_argument("--tos-probe-url", help="like --dry-run-url, then submit checkout WITHOUT the TOS box (WHMCS refuses; no order)")
@@ -2529,8 +2575,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     config = load_config(args.config)
     one_off = args.check_login or args.dry_run_url or args.tos_probe_url or args.check_exits
-    if not one_off and not (config.get("boil_autobuy") or {}).get("enabled"):
-        LOG.info("boil_autobuy is disabled in the config")
+    section = dict(config.get("boil_autobuy") or {})
+    if args.account:
+        section.update((section.get("accounts") or {}).get(args.account) or {})
+    if not one_off and not section.get("enabled"):
+        LOG.info("boil_autobuy%s is disabled in the config", " account %s" % args.account if args.account else "")
         return 0
     buyer = BoilAutoBuyer(config, args)
     if args.check_login:

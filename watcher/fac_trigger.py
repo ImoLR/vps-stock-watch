@@ -13,7 +13,7 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 
 LOG = logging.getLogger(__name__)
@@ -24,14 +24,16 @@ MAX_AGE_SECONDS = 6 * 3600
 
 
 def post_trigger(
-    directory: Optional[str],
+    directory: Union[str, Sequence[str], None],
     source: str,
     urls: Iterable[str] = (),
     text: str = "",
     **extra: Any,
 ) -> Optional[Path]:
     """Queue one sighting. Never raises: the monitors must keep running.
-    ``extra`` fields (e.g. ``public``) are passed through to the buyer."""
+    ``extra`` fields (e.g. ``public``) are passed through to the buyer.
+    A list of directories queues a copy in each: one per buyer (BOIL has
+    two accounts since 2026-12-11), as each buyer deletes what it takes."""
     if not directory:
         return None
     payload = dict(extra)
@@ -43,17 +45,19 @@ def post_trigger(
     })
     if not payload["urls"]:
         return None
-    try:
-        path = Path(directory)
-        path.mkdir(parents=True, exist_ok=True)
-        name = "%.6f-%s.json" % (payload["at"], uuid.uuid4().hex[:8])
-        tmp = path / (name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(str(tmp), str(path / name))
-        return path / name
-    except OSError:
-        LOG.exception("cannot queue FAC auto-buy trigger")
-        return None
+    first = None
+    for item in [directory] if isinstance(directory, str) else directory:
+        try:
+            path = Path(item)
+            path.mkdir(parents=True, exist_ok=True)
+            name = "%.6f-%s.json" % (payload["at"], uuid.uuid4().hex[:8])
+            tmp = path / (name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp), str(path / name))
+            first = first or path / name
+        except OSError:
+            LOG.exception("cannot queue auto-buy trigger in %s", item)
+    return first
 
 
 def take_triggers(directory: str, now: Optional[float] = None) -> List[Dict[str, Any]]:

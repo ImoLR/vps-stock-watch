@@ -164,6 +164,28 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(ba.plan_cycles({"monthly": "$30.00 USD 月繳"}, jpus, short, False)[2], [])
         self.assertEqual(ba.plan_cycles({"monthly": "$29.00 USD 月繳"}, jpus, short, False)[2], [("monthly", 29.0)])
 
+    def test_lottery_box_target(self):
+        box = {"key": "luckybox", "label": "盲盒", "include": ["盲盒", "lucky box", "luckybox", "福袋"],
+               "name_exclude": [], "ipv4_rule": False, "by_total": True, "need_balance": True}
+        cfg = dict(CFG, targets=list(CFG["targets"]) + [box])
+
+        def key(text):
+            target = ba.match_target(text, cfg)
+            return target and target["key"]
+
+        # Black Friday's box: names SeedNet / 日本 prizes, no 動態 -> the box.
+        self.assertEqual(key("2026年黑五盲盒 獎池：SeedNet 年付、SoftBank 日本 1000Mbps"), "luckybox")
+        self.assertEqual(key("聖誕 Lucky Box 1區NAT 靜態 IP"), "luckybox")  # no NAT / IP rule for it
+        # Regular targets still come first and keep their rules.
+        self.assertEqual(key("2027 羊年 SeedNet 300Mbps VPS 動態 PPPoE IP"), "seednet")
+        self.assertIsNone(key("2027 羊年 SeedNet 300Mbps VPS"))
+        self.assertIsNone(key("1區NAT - SeedNet 300M 動態"))
+        # Any cycle, cheapest total first, no cap.
+        cycles = {"annually": "$999.00 USD 年繳", "monthly": "$111.00 USD 月繳"}
+        rule, cap, ranked = ba.plan_cycles(cycles, box, CFG["short_cycles"], False)
+        self.assertEqual((rule, cap), ("任意周期", float("inf")))
+        self.assertEqual([c for c, _ in ranked], ["monthly", "annually"])
+
     def test_promo_codes(self):
         self.assertEqual(ba.promo_codes("黑五優惠碼：BF2026，年付 7 折"), ["BF2026"])
         self.assertEqual(ba.promo_codes("优惠码 `XMAS-50` 和 折扣碼「NY27」"), ["XMAS-50", "NY27"])
@@ -493,6 +515,70 @@ class BuyerTest(unittest.TestCase):
             self.assertIsNone(site.posted_checkout)
             self.assertIn("余额不够全额付款", buyer.sent[0])
             self.assertNotIn("seednet", buyer.done)
+
+    def test_lottery_box_is_bought_only_when_the_balance_pays_it_and_seednet(self):
+        box = {"key": "luckybox", "label": "盲盒", "include": ["盲盒"], "name_exclude": [],
+               "ipv4_rule": False, "by_total": True, "need_balance": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(name="2027年聖誕盲盒", desc="獎池：SeedNet 年付、SoftBank 日本",
+                            cycles=[("monthly", "$111.00 USD 月繳"), ("annually", "$999.00 USD 年繳")],
+                            checkout=checkout_page(total="$111.00 USD", balance="$400.00 USD"))
+            buyer = self.buyer(tmp, site)
+            buyer.targets = buyer.cfg["targets"] = list(buyer.targets) + [box]
+            # $400 - $111 < SeedNet's $342: no order, stays armed.
+            self.assertEqual(buyer.order("700"), ba.OrderResult.WAIT)
+            self.assertIsNone(site.posted_checkout)
+            self.assertIn("盲盒要余额全额付清，而且付完还要留 $342 给 SeedNet", buyer.sent[0])
+            site.checkout = checkout_page(total="$111.00 USD", balance="$460.00 USD")
+            self.assertEqual(buyer.order("700"), ba.OrderResult.BOUGHT)
+            self.assertEqual(site.configured[-1], "monthly")  # cheapest total
+            self.assertIn("luckybox", buyer.done)
+            # One per account: the next box is not a target any more.
+            self.assertEqual(buyer.order("701"), ba.OrderResult.DROP)
+
+    def test_second_account_has_its_own_files_and_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(no_notify=True, dry_run_url=None, check_login=False, tos_probe_url=None,
+                                      account="b")
+            config = {"boil_autobuy": {
+                "label": "A号", "marker_file": str(Path(tmp) / "done.json"),
+                "cookie_file": str(Path(tmp) / "cookies.json"), "clearance_file": str(Path(tmp) / "cl.json"),
+                "proxy": "socks5://127.0.0.1:1089", "exit_name": "hk99u",
+                "accounts": {"b": {
+                    "label": "B号", "account_file": str(Path(tmp) / "b.env"),
+                    "marker_file": str(Path(tmp) / "b_done.json"), "cookie_file": str(Path(tmp) / "b_cookies.json"),
+                    "clearance_file": str(Path(tmp) / "b_cl.json"), "trigger_dir": str(Path(tmp) / "b_triggers"),
+                    "promo_file": str(Path(tmp) / "b_promo.json"),
+                    "proxy": "socks5://127.0.0.1:1091", "exit_name": "pqstw",
+                    "backup_exits": [{"name": "tw61", "proxy": "socks5://127.0.0.1:1092"}]}}}}
+            (Path(tmp) / "b.env").write_text("BOIL_EMAIL=b@example.com\nBOIL_PASSWORD={A!+;m)|x=y{\n", "utf-8")
+            status = Path(tmp) / "status"
+            with patch.object(ba, "STATUS_DIR", str(status)), \
+                    patch.object(ba, "telegram_credentials", return_value={"token": None, "chat_id": None}):
+                buyer = ba.BoilAutoBuyer(config, args)
+            self.assertEqual(buyer.name, "boil_b")
+            self.assertEqual((buyer.email, buyer.password), ("b@example.com", "{A!+;m)|x=y{"))
+            self.assertEqual([e.name for e in buyer.exits], ["pqstw", "tw61"])
+            self.assertEqual(buyer.main_exit.proxy, "socks5://127.0.0.1:1091")
+            self.assertEqual(buyer.trigger_dir, str(Path(tmp) / "b_triggers"))
+            self.assertEqual(buyer.exits[1].path, Path(tmp) / "b_cl_tw61.json")
+            self.assertEqual(buyer.heartbeat.path, status / "boil_b.json")
+            self.assertEqual(buyer.heartbeat.data["title"], "BOIL·B号 SeedNet / 日本/美國")
+            buyer.telegram = mock.Mock()
+            buyer.notify("✅ <b>BOIL 抢购</b>")
+            buyer.telegram.send.assert_called_once_with("[B号] ✅ <b>BOIL 抢购</b>")
+            args.account = "c"
+            with patch.object(ba, "STATUS_DIR", str(status)), self.assertRaises(SystemExit):
+                ba.BoilAutoBuyer(config, args)
+
+    def test_triggers_fan_out_to_every_buyer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = str(Path(tmp) / "a"), str(Path(tmp) / "b")
+            self.assertIsNotNone(post_trigger([a, b], "tg-channel", [BASE + "store/festive-offer"], "開賣"))
+            first, second = take_triggers(a), take_triggers(b)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first, second)
+            self.assertEqual(take_triggers(a), [])
 
     def test_seednet_card_goes_before_japan_in_one_festive_group(self):
         with tempfile.TemporaryDirectory() as tmp:

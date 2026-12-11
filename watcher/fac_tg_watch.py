@@ -52,7 +52,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Union
 
 import requests
 
@@ -361,8 +361,11 @@ class Relay:
         # even without a shop link (the buyer learns the code from the text).
         self.promo_words = [str(word) for word in item.get("promo_words") or []]
         self.promo_url = str(item.get("promo_url") or "")
+        # One queue per buyer: a list fans each trigger out (BOIL, 2 accounts).
         trigger_dir = item.get("autobuy_trigger_dir")
-        self.trigger_dir = str(base / str(trigger_dir)) if trigger_dir else None
+        self.trigger_dir: Union[str, List[str], None] = (
+            [str(base / str(value)) for value in trigger_dir] if isinstance(trigger_dir, list)
+            else str(base / str(trigger_dir)) if trigger_dir else None)
         # BOIL (2026-11-27): alert windows, during which the channel is also
         # pulled (see watcher.fac_trigger.open_alert). An announcement from the
         # channel or staff with these words but no shop link opens one.

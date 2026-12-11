@@ -1,0 +1,15 @@
+[Unit]
+Description=SOCKS exits for boil-autobuy-b, account B's backup: xray VLESS to the TW sub's nodes TW-4789 (:1092) and TW-4876 (:1093), both 61.61.100.10 (AS9919)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# /etc/boil-exit-tw61/config.json (0600, holds the sub's UUIDs; not in git):
+# socks inbounds 127.0.0.1:1092 -> TW-4789, 127.0.0.1:1093 -> TW-4876.
+ExecStart=/usr/local/bin/xray run -c /etc/boil-exit-tw61/config.json
+Restart=always
+RestartSec=20
+MemoryMax=150M
+
+[Install]
+WantedBy=multi-user.target

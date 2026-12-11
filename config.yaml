@@ -77,7 +77,8 @@ fac_tg_watch:
       link_hosts: [cloud.boil.network]
       # Boil, the shop account and the two support accounts the channel names.
       staff_usernames: [zby88zby, BoilCloud, McDonalds_Boil, mafumafu_i]
-      autobuy_trigger_dir: data/autobuy/boil_triggers
+      # One queue per BOIL account (2026-12-11): A, B.
+      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers]
       # 2026-11-24 (user): promo codes from the channel or staff are used by
       # boil-autobuy; such a post wakes it even without a shop link.
       promo_words: [優惠碼, 优惠码, 折扣碼, 折扣码, 優惠代碼, 优惠代码, 促銷代碼, 促销代码, 促銷碼, 促销码, promo code, coupon]
@@ -212,9 +213,19 @@ fac_autobuy:
 #    never start this.
 boil_autobuy:
   enabled: true
+  # Two main accounts since 2026-12-11 (user), same rules, fully apart (own
+  # login, top-up, exits): A = happyli1 (this section), B = accounts.b below
+  # (boil-autobuy-b.service, --account b). Telegram names the account.
+  label: A号
   targets:
     - {key: seednet, label: SeedNet, include: [seednet, seed net, 遠傳, 远传], annual_only_month: 28.5, any_cycle_month: 28.5}
     - {key: jpus, label: 日本/美國, include: [日本, japan, 美國, 美国, usa], annual_only_month: 40, any_cycle_month: 29.99, need_balance: true}
+    # The lottery blind box (user, 2026-12-11; Black Friday's "2026年黑五盲盒",
+    # PID 553, $111 月繳): one per account (每人限購一份), no dynamic-IP / NAT
+    # rule and no price cap (it may not stay $111); any cycle, cheapest total
+    # first; only if the balance pays it in full and still leaves SeedNet's
+    # $342 while SeedNet is not bought; max_total still applies.
+    - {key: luckybox, label: 盲盒, include: [盲盒, lucky box, luckybox, 福袋], name_exclude: [], ipv4_rule: false, by_total: true, need_balance: true}
   require_words: [動態, 动态, dynamic]
   static_words: [靜態, 静态, static]
   name_exclude: [nat, cgnat, 盲盒, lucky box, 福袋]
@@ -248,6 +259,28 @@ boil_autobuy:
   # are dropped); at 09:05 the clearance is renewed and the login checked,
   # then renewed every 20-26 min (random) as usual. The 04:00 IP change falls inside.
   quiet_hours: "00:05-09:05"
+  # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
+  # never in git). Everyday exit: the PQS TW box's IP (HiNet; BOIL sees its
+  # IPv6, as with HK99U/158), boil-exit-pqstw.service, key limited to
+  # cloud.boil.network:443. Backup: 61.61.100.10 (AS9919 Taoyuan, the friend's
+  # TW sub, nodes TW-4789 :1092 / TW-4876 :1093 on the same IP),
+  # boil-exit-tw61.service (xray). Its own trigger queue (the relay and the
+  # monitor fan each trigger out), files, browser profile and port.
+  accounts:
+    b:
+      label: B号
+      account_file: data/boil_b_account.env
+      cookie_file: data/boil_b_cookies.json
+      marker_file: data/boil_b_autobuy_done.json
+      promo_file: data/autobuy/boil_b_promo.json
+      trigger_dir: data/autobuy/boil_b_triggers
+      browser_profile: data/boil_b_profile
+      browser_port: 9296
+      clearance_file: data/boil_b_clearance.json
+      proxy: socks5://127.0.0.1:1091
+      exit_name: pqstw
+      backup_exits:
+        - {name: tw61, proxy: "socks5://127.0.0.1:1092"}
 
 suspicious_keywords:
   - test
@@ -383,7 +416,7 @@ providers:
     enabled: true
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
-    autobuy_trigger_dir: data/autobuy/boil_triggers
+    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers]  # accounts A, B
     # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
     # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
     # A failed exit (tunnel down / timeout: retried after 10 min; 403 or

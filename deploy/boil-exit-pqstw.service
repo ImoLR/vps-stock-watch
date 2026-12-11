@@ -1,0 +1,14 @@
+[Unit]
+Description=SOCKS exit for boil-autobuy-b, account B: SSH -D to PQS TW (HiNet, dynamic IPv4; BOIL is reached over its IPv6): account B's everyday exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Key restricted on PQS (production FLVX landing node) to cloud.boil.network:443.
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1091 -i /root/.ssh/id_ed25519_boil_b -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=boil-pqstw -o StrictHostKeyChecking=yes -o CheckHostIP=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@pqstw.imgamer.top
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

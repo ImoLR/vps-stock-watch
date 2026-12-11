@@ -1027,6 +1027,19 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   - 隧道监视（2026-12-11 起，用户）：每 60 秒看一次每个出口本机的 SOCKS 端口（只连本机，不发任何请求出去），
     断了 ≥ 10 分钟（`tunnel_alert_minutes`）发 TG，恢复了再发一条；夜间暂停时只记日志，到 09:05 还断着就报。
     起因：12-11 158 从 04:02 断到 13:35（厂商那边断线），没有任何通知。`--check-exits` 遇到不通的出口也只记这一条，接着查下一条。
+- **第二个主账号 B 号（2026-12-11 起，用户）**：和 A 号（happyli1）规则一样、完全分开（登录、充值方式、出口都不同），
+  `boil-autobuy-b.service` = `--account b`，配置是 `boil_autobuy.accounts.b` 叠在主配置上（自己的登录文件
+  `data/boil_b_account.env`（不进 git）、cookie、标记、优惠码、触发队列、浏览器 profile / 端口 9296、通行证文件）。
+  TG 每条消息前面标 `[A号]` / `[B号]`，/autobuy 菜单里是两个抢购程序（boil、boil_b）。
+  - 出口：平时走 PQS TW（`boil-exit-pqstw.service` → :1091，HiNet；BOIL 看到的是它的 IPv6，和 HK99U / 158 一样）。
+    PQS 是线上 FLVX 落地机，所以 key（`id_ed25519_boil_b`）限制成只能连 `cloud.boil.network:443` 和
+    `challenges.cloudflare.com:443`（Chromium 过验证要用第二个，少了它浏览器过不了）。备用是朋友订阅里的
+    61.61.100.10（AS9919 桃园，TW-4789 → :1092，同 IP 的 TW-4876 → :1093 手动备用），`boil-exit-tw61.service`（xray，
+    配置 `/etc/boil-exit-tw61/config.json`，0600，含订阅 UUID，不进 git）。
+  - 触发扇出：TG 中继和 boilcloud_sale 的 `autobuy_trigger_dir` 是列表，每个触发给每个账号的队列各放一份（抢购程序读完就删）。
+- **盲盒（2026-12-11 起，用户，两个账号都买）**：第三个目标 `luckybox`（盲盒 / lucky box / 福袋），每个账号一份（每人限購一份）。
+  不看动态 IP、NAT，没有价格上限（不一定还是 $111），任意周期挑今日总价最便宜的；余额要全额付清，SeedNet 没买到时
+  还要留 $342 给它（和日美一样排在 SeedNet 后面）；`max_total` 480 照样管。活动页上出现盲盒卡也会唤醒抢购程序。
 - **置顶旧帖（2026-12-10 起，用户）**：BOIL 频道置顶一条旧帖（或群里由 BOIL 自己的账号置顶、或置顶的是他们自己的帖子/频道转发），
   中继会再发一次（标 📌），帖子里有 `prep_words` 就开警戒窗口（就算帖子带商城链接也开；置顶本身不唤醒抢购程序）。
   刚发出 10 分钟内就被置顶的新帖不重复处理（发帖时已经处理过）。
@@ -1035,6 +1048,7 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
 
 ```bash
 .venv/bin/python -m watcher.boil_autobuy --check-login        # 登录并显示余额
+.venv/bin/python -m watcher.boil_autobuy --account b --check-login   # B 号
 # 只用公开在售的正价商品测试；--cycle 指定该商品有的周期
 .venv/bin/python -m watcher.boil_autobuy --dry-run-url "https://cloud.boil.network/cart.php?a=add&pid=457" --cycle quarterly
 .venv/bin/python -m watcher.boil_autobuy --tos-probe-url "https://cloud.boil.network/cart.php?a=add&pid=457" --cycle quarterly
