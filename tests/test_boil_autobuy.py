@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import io
 import json
 import re
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -1058,6 +1061,86 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(buyer.main_exit.name, "dw")
             self.assertEqual(buyer.direct_until, float("-inf"))
             self.assertIn("隧道不通", buyer.sent[0])
+
+    def test_tunnel_down_ten_minutes_tells_once_then_says_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            buyer.home = buyer.main_exit
+            down = {"socks5://127.0.0.1:1083"}
+            clock = [1000.0]
+
+            def check():
+                buyer.next_tunnel_check = float("-inf")
+                with patch.object(ba, "socks_up", side_effect=lambda p: p not in down), \
+                        patch.object(ba.time, "monotonic", return_value=clock[0]):
+                    buyer.watch_tunnels()
+
+            check()
+            clock[0] += 5 * 60
+            check()
+            self.assertEqual(buyer.sent, [])  # not yet 10 minutes
+            buyer.quiet = True
+            clock[0] += 6 * 60
+            check()
+            self.assertEqual(buyer.sent, [])  # quiet hours: only logged
+            buyer.quiet = False
+            check()
+            check()
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("备用出口 dw 的隧道断了 11 分钟", buyer.sent[0])
+            self.assertIn("main、bv", buyer.sent[0])
+            down.clear()
+            clock[0] += 60
+            check()
+            self.assertIn("dw 的隧道恢复了", buyer.sent[1])
+            check()
+            self.assertEqual(len(buyer.sent), 2)
+
+    def test_tunnel_down_and_back_unnoticed_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            buyer.home = buyer.main_exit
+            with patch.object(ba, "socks_up", return_value=False):
+                buyer.watch_tunnels()
+            buyer.next_tunnel_check = float("-inf")
+            with patch.object(ba, "socks_up", return_value=True):
+                buyer.watch_tunnels()
+            self.assertEqual(buyer.sent, [])
+            self.assertIsNone(buyer.main_exit.tunnel_lost)
+
+    def test_socks_up_needs_a_socks_greeting(self):
+        import socket  # noqa: PLC0415
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def answer(reply):
+            conn, _ = server.accept()
+            conn.recv(3)
+            conn.sendall(reply)
+            conn.close()
+
+        for reply, want in ((b"\x05\x00", True), (b"HTTP", False)):
+            thread = threading.Thread(target=answer, args=(reply,))
+            thread.start()
+            self.assertEqual(ba.socks_up("socks5://127.0.0.1:%d" % port), want)
+            thread.join()
+        server.close()
+        self.assertFalse(ba.socks_up("socks5://127.0.0.1:%d" % port))
+
+    def test_check_exits_reports_a_dead_tunnel_and_goes_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            buyer.exits = buyer.exits[:2]
+            out = io.StringIO()
+            with patch.object(ba, "socks_up", side_effect=lambda p: p.endswith(":1082")), \
+                    patch.object(ba.requests.Session, "get", return_value=resp("<p>ok</p>", BASE)), \
+                    patch.object(buyer, "refresh_clearance", return_value=True), \
+                    patch.object(ba.time, "sleep"), contextlib.redirect_stdout(out):
+                self.assertEqual(buyer.check_exits(), 1)
+            self.assertIn("main: cart page over HTTP 200", out.getvalue())
+            self.assertIn("dw: tunnel down", out.getvalue())
 
     def test_check_keeps_a_clearance_cloudflare_still_accepts(self):
         class FakeChrome:

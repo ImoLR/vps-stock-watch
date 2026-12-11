@@ -69,6 +69,7 @@ import random
 import re
 import secrets
 import signal
+import socket
 import string
 import threading
 import time
@@ -172,6 +173,12 @@ DEFAULTS: Dict[str, Any] = {
     "rush_spacing_seconds": 1.0,
     # The tunnel is down: straight from this host for this long.
     "direct_fallback_minutes": 10,
+    # Every exit's local SOCKS port is looked at this often (no request
+    # leaves the box); one down this long gets a TG, and another when it is
+    # back. In the quiet hours only logged; still down when they end -> TG
+    # (user, 2026-12-11: 158 was down 04:02-13:35 and nobody knew).
+    "tunnel_check_seconds": 60,
+    "tunnel_alert_minutes": 10,
     # Taiwan time, e.g. "00:05-09:05": no BOIL request at all meanwhile
     # (TG still notifies; its links are dropped). When they end, the
     # clearance is renewed and the login checked (see watcher.quiet_hours).
@@ -317,6 +324,8 @@ class Exit:
         self.fresh: Optional[str] = None  # a sale may be near: "renew" or "check" it now
         self.blocked_until = float("-inf")  # monotonic: BOIL blocked this exit
         self.told_blocked = float("-inf")   # monotonic: last Telegram about that
+        self.tunnel_lost: Optional[float] = None  # monotonic: its SOCKS port stopped answering
+        self.told_tunnel = False                  # TG sent for that
         try:
             saved = json.loads(path.read_text("utf-8"))
             self.ua, self.cookie, self.at = str(saved["ua"]), dict(saved["cookie"]), float(saved.get("at") or 0)
@@ -376,6 +385,19 @@ def pac_script(hosts: Iterable[str], proxy: str) -> str:
     test = " || ".join('host == "%s"' % host for host in hosts)
     body = 'function FindProxyForURL(url, host) { if (%s) return "SOCKS5 %s"; return "DIRECT"; }' % (test, hostport)
     return "data:application/x-javascript-config;base64," + base64.b64encode(body.encode()).decode()
+
+
+def socks_up(proxy: str, timeout: float = 3.0) -> bool:
+    """Does the local SOCKS5 port of ``proxy`` (an SSH -D tunnel) answer a
+    greeting? ssh listens only while connected, so nothing leaves the box."""
+    parsed = urlparse(proxy)
+    try:
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 1080), timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(b"\x05\x01\x00")
+            return sock.recv(2) == b"\x05\x00"
+    except OSError:
+        return False
 
 
 def not_sent(exc: Exception) -> bool:
@@ -879,6 +901,7 @@ class BoilAutoBuyer:
         self.direct_until = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
         self.quiet = False
+        self.next_tunnel_check = float("-inf")
         # The exits: refreshes always use the main one, a buy the first good one.
         clearance_path = Path(str(cfg["clearance_file"]))
         self.main_exit = Exit(str(cfg["exit_name"]), str(cfg.get("proxy") or "").strip(), clearance_path, main=True)
@@ -1021,6 +1044,40 @@ class BoilAutoBuyer:
         LOG.info("main exit %s usable again: back to it", home.name)
         self.make_main(home)
         home.fresh = "renew"
+
+    def watch_tunnels(self) -> None:
+        """Every tunnel_check_seconds: is each exit's SOCKS port up? Down for
+        tunnel_alert_minutes -> TG (not in the quiet hours), back -> TG again."""
+        now = time.monotonic()
+        if now < self.next_tunnel_check:
+            return
+        self.next_tunnel_check = now + float(self.cfg["tunnel_check_seconds"])
+        for exit_ in self.exits:
+            if not exit_.proxy:
+                continue
+            role = "日常出口" if exit_ is self.home else "备用出口"
+            if socks_up(exit_.proxy):
+                if exit_.tunnel_lost is not None:
+                    minutes = (now - exit_.tunnel_lost) / 60
+                    LOG.info("exit %s tunnel back after %.0f min", exit_.name, minutes)
+                    if exit_.told_tunnel:
+                        self.notify("✅ <b>BOIL 主账号%s %s 的隧道恢复了</b>（断了约 %.0f 分钟）"
+                                    % (role, html.escape(exit_.name), minutes))
+                exit_.tunnel_lost, exit_.told_tunnel = None, False
+                continue
+            if exit_.tunnel_lost is None:
+                exit_.tunnel_lost = now
+                LOG.warning("exit %s tunnel down (%s not answering)", exit_.name, exit_.proxy)
+            minutes = (now - exit_.tunnel_lost) / 60
+            if exit_.told_tunnel or self.quiet or minutes < float(self.cfg["tunnel_alert_minutes"]):
+                continue
+            exit_.told_tunnel = True
+            others = [e.name for e in self.exits if e is not exit_ and e.proxy and e.tunnel_lost is None]
+            self.notify("⚠️ <b>BOIL 主账号%s %s 的隧道断了 %.0f 分钟</b>\n%s 连不上，systemd 还在自动重连"
+                        "（多半是那台机器断线或换了 IP）。%s恢复了会再报。"
+                        % (role, html.escape(exit_.name), minutes, html.escape(exit_.proxy),
+                           "要用时会改走 %s。" % html.escape("、".join(others)) if others
+                           else "其他出口也不通：主账号没有可用出口！"))
 
     def _load_cookies(self) -> None:
         try:
@@ -2333,6 +2390,7 @@ class BoilAutoBuyer:
         self.keeper.start()
         try:
             while not self.stopping:
+                self.watch_tunnels()
                 if self.quiet_step():
                     time.sleep(1)
                     continue
@@ -2404,20 +2462,29 @@ class BoilAutoBuyer:
         gap = float(self.cfg["page_spacing_seconds"])
         bad = 0
         for exit_ in self.exits:
+            if exit_.proxy and not socks_up(exit_.proxy):
+                # 2026-12-11: 158's tunnel was down and the whole check died on it.
+                print("%s: tunnel down (%s not answering), skipped" % (exit_.name, exit_.proxy))
+                bad += 1
+                continue
             session = self._new_session()
             self._dress(session, exit_)
-            shop = session.get(urljoin(self.base_url, "store/festive-offer"), timeout=self.timeout)
-            print("%s: festive-offer HTTP %s%s" % (exit_.name, shop.status_code,
-                                                   " (challenge)" if cf_challenge(shop) else ""))
-            time.sleep(gap)
-            ok = self.refresh_clearance(exit_)
-            print("%s: Chromium %s" % (exit_.name, "passed" if ok else "did NOT pass"))
-            time.sleep(gap)
-            self._dress(session, exit_)
-            cart = session.get(urljoin(self.base_url, "cart.php?a=view"), timeout=self.timeout)
-            print("%s: cart page over HTTP %s%s" % (exit_.name, cart.status_code,
-                                                    " (challenge)" if cf_challenge(cart) else ""))
-            bad += not (ok and cart.status_code == 200 and not cf_challenge(cart))
+            try:
+                shop = session.get(urljoin(self.base_url, "store/festive-offer"), timeout=self.timeout)
+                print("%s: festive-offer HTTP %s%s" % (exit_.name, shop.status_code,
+                                                       " (challenge)" if cf_challenge(shop) else ""))
+                time.sleep(gap)
+                ok = self.refresh_clearance(exit_)
+                print("%s: Chromium %s" % (exit_.name, "passed" if ok else "did NOT pass"))
+                time.sleep(gap)
+                self._dress(session, exit_)
+                cart = session.get(urljoin(self.base_url, "cart.php?a=view"), timeout=self.timeout)
+                print("%s: cart page over HTTP %s%s" % (exit_.name, cart.status_code,
+                                                        " (challenge)" if cf_challenge(cart) else ""))
+                bad += not (ok and cart.status_code == 200 and not cf_challenge(cart))
+            except requests.RequestException as exc:
+                print("%s: error %s" % (exit_.name, type(exc).__name__))
+                bad += 1
             time.sleep(gap)
         return 1 if bad else 0
 
