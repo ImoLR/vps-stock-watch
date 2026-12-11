@@ -1092,10 +1092,12 @@ class BuyerTest(unittest.TestCase):
                 self.assertEqual(buyer.order(BASE + "store/festive-offer/product-540"), ba.OrderResult.BOUGHT)
             steps = sent[:submitted[0]]
             # add, configure, cart, checkout page, invoices, submit: each 1-2 s after the last
-            # page came back; the configure form 2-3 s after its page.
+            # page came back; the configure form 2-3 s after its page; the cart
+            # right after the configure post (the page's own script goes on).
             self.assertGreaterEqual(len(steps), 6)
             for index, (before, after) in enumerate(zip(steps, steps[1:]), 1):
-                low, high = (2.0, 3.0) if "a=confproduct" in urls[index] else (1.0, 2.0)
+                low, high = ((2.0, 3.0) if "a=confproduct" in urls[index]
+                             else (0.0, 0.0) if "a=confproduct" in urls[index - 1] else (1.0, 2.0))
                 self.assertGreaterEqual(after - (before + 0.4), low - 1e-6)
                 self.assertLessEqual(after - (before + 0.4), high + 1e-6)
             self.assertIn("a=confproduct", "".join(urls[:submitted[0]]))

@@ -1985,7 +1985,10 @@ class BoilAutoBuyer:
             if self.browser_mode:
                 view = self._bpage()  # the configure page went on to the cart by itself
             else:
-                view = self.request("GET", "cart.php?a=view", spacing=self.spacing, referer=response.url)
+                # As the page's own script does once 繼續's ajax post is
+                # accepted: straight on to the cart, no click and no wait
+                # (user, 2026-12-11; was a 1-2 s gap like a click).
+                view = self.request("GET", "cart.php?a=view", spacing=0, referer=response.url)
             if code:
                 self.apply_promo(code, data.get("token", ""))
             if self.browser_mode:
