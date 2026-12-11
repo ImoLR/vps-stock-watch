@@ -536,6 +536,22 @@ class BuyerTest(unittest.TestCase):
             # One per account: the next box is not a target any more.
             self.assertEqual(buyer.order("701"), ba.OrderResult.DROP)
 
+    def test_box_only_sale_buys_the_box_without_keeping_seednets_money(self):
+        # User, 2026-12-11: one announcement per sale; box only -> buy the box.
+        box = {"key": "luckybox", "label": "盲盒", "include": ["盲盒"], "name_exclude": [],
+               "ipv4_rule": False, "by_total": True, "need_balance": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(name="2027年聖誕盲盒", desc="獎池：SeedNet 年付",
+                            cycles=[("monthly", "$111.00 USD 月繳")],
+                            checkout=checkout_page(total="$111.00 USD", balance="$400.00 USD"),
+                            festive_cards=[{"pid": 700, "name": "2027年聖誕盲盒", "stock": 3,
+                                            "bandwidth": "獎池：SeedNet 年付"}])
+            buyer = self.buyer(tmp, site)
+            buyer.targets = buyer.cfg["targets"] = list(buyer.targets) + [box]
+            self.assertEqual(buyer.attempt(BASE + "store/festive-offer"), ba.OrderResult.BOUGHT)
+            self.assertEqual(buyer.sale_keys, {"luckybox"})
+            self.assertIn("luckybox", buyer.done)
+
     def test_second_account_has_its_own_files_and_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = argparse.Namespace(no_notify=True, dry_run_url=None, check_login=False, tos_probe_url=None,

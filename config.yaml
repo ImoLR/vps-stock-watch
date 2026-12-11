@@ -277,6 +277,9 @@ boil_autobuy:
       browser_profile: data/boil_b_profile
       browser_port: 9296
       clearance_file: data/boil_b_clearance.json
+      # Orders clicked through in a browser, like the FAC buyer (user,
+      # 2026-12-11; A stays plain HTTP): own profile data/boil_b_profile_buy, port 9297.
+      order_mode: browser
       proxy: socks5://127.0.0.1:1091
       exit_name: pqstw
       backup_exits:

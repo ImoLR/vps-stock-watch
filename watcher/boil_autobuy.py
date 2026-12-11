@@ -75,6 +75,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -191,6 +192,20 @@ DEFAULTS: Dict[str, Any] = {
     # right before a buy when it may hold something.
     "browser_profile": "data/boil_profile",
     "browser_port": 9294,
+    # How orders are placed: "http" (plain requests, the pages' own form
+    # posts) or "browser" (user, 2026-12-11, account B: the whole order is
+    # clicked through in a Chromium, like the FAC buyer: the card's
+    # 立即購買, the configure page's 繼續, 結帳, 完成訂購). The browser has
+    # its own profile and port, starts when a sale may be near (or at the
+    # first order step) and stops when nothing is near any more. Prices,
+    # rules and the invoice checks stay the same.
+    "order_mode": "http",
+    "buy_browser_profile": "",   # default: <browser_profile>_buy
+    "buy_browser_port": 0,       # default: browser_port + 1
+    # Longest wait for one page in the buy browser, and for Cloudflare's
+    # challenge there (the browser passes it by itself).
+    "browser_step_timeout_seconds": 30,
+    "browser_challenge_seconds": 30,
     "clearance_file": "data/boil_clearance.json",
     "clearance_timeout_seconds": 60,
     # While links are armed a try that has not passed by then is given up
@@ -953,6 +968,18 @@ class BoilAutoBuyer:
         self.told_all_challenged = False
         # Set by add_to_cart: the last product page said 缺貨中.
         self.sold_out = False
+        # Targets the sale being bought sells (None: not read yet); see reserve_for.
+        self.sale_keys: Optional[set] = None
+        # Buying in a browser (order_mode: browser): its Chromium, the exit it
+        # goes out through, and the thread it belongs to (Playwright's sync
+        # API is per thread).
+        mode = str(getattr(args, "order_mode", None) or cfg["order_mode"])
+        if mode not in ("http", "browser"):
+            raise SystemExit("order_mode must be http or browser, not %r" % mode)
+        self.browser_mode = mode == "browser"
+        self.buy_chrome: Any = None
+        self.buy_chrome_exit: Optional[Exit] = None
+        self.buy_thread: Optional[threading.Thread] = None
         self.stopping = False
         # A one-off test run: a challenge is handled as in a buy.
         self.one_off = bool(getattr(args, "dry_run_url", None) or getattr(args, "tos_probe_url", None)
@@ -1340,6 +1367,18 @@ class BoilAutoBuyer:
                              % (url, float(self.cfg["challenge_wait_minutes"])))
 
     def refresh_clearance(self, exit_: Optional[Exit] = None, keep: bool = False) -> bool:
+        """See _refresh_clearance. On the thread that runs the buy browser it
+        runs in a helper thread (one Playwright per thread)."""
+        if self.buy_chrome is None or threading.current_thread() is not self.buy_thread:
+            return self._refresh_clearance(exit_, keep)
+        box: List[bool] = []
+        helper = threading.Thread(target=lambda: box.append(self._refresh_clearance(exit_, keep)),
+                                  name="clearance-once", daemon=True)
+        helper.start()
+        helper.join()
+        return bool(box and box[0])
+
+    def _refresh_clearance(self, exit_: Optional[Exit] = None, keep: bool = False) -> bool:
         """Open the cart page once in a plain Chromium (it passes Cloudflare's
         challenge by itself) through ``exit_`` (default: the main one), then
         give its cf_clearance and user agent to the sessions using that exit.
@@ -1519,6 +1558,11 @@ class BoilAutoBuyer:
             exit_.fresh = "check" if keep else "renew"
             exit_.next_try = min(exit_.next_try, time.monotonic())
         LOG.info("a sale may be near: %s", ", ".join("%s %s" % (e.fresh, e.name) for e in self.exits))
+        if self.browser_mode:
+            try:
+                self.buy_browser()  # started now, not at the first order step (no request yet)
+            except Exception:
+                LOG.exception("cannot start the buy browser")
 
     # -- login -------------------------------------------------------------
     @staticmethod
@@ -1559,6 +1603,9 @@ class BoilAutoBuyer:
         never opens by itself.)"""
         if not self.cart_dirty:
             return  # emptied already, and nothing added since
+        if self.browser_mode and self.buy_chrome is not None:
+            self._empty_cart_browser()
+            return
         spacing = self.cfg["order_spacing_seconds"]
         view = self.request("GET", "cart.php?a=view", spacing=spacing)
         if not cart_is_empty(view.text):
@@ -1579,6 +1626,256 @@ class BoilAutoBuyer:
         # Not "餘額上限" (the balance cap) on the same page.
         match = re.search(r"(?:目前餘額|目前余额|current balance)\s*:?\s*(\$\s*[\d,]+(?:\.\d+)?)", text, re.I)
         return parse_usd(match.group(1)) if match else None
+
+    # -- buying in a browser (order_mode: browser) -----------------------
+    def buy_browser(self) -> Any:
+        """The buy line's Chromium (started if needed) going out through the
+        current buy exit, with the HTTP session's login and that exit's
+        clearance put into it. A new exit means a new browser (its proxy is
+        set at start)."""
+        if self.buy_chrome is not None and (not self.buy_chrome.running or self.buy_chrome_exit is not self.exit):
+            self.stop_buy_browser()
+        if self.buy_chrome is None:
+            from .fac_autobuy import ChromeSession, chrome_executable
+
+            exit_ = self.exit
+            args = []
+            if exit_.proxy and not (exit_.main and time.monotonic() < self.direct_until):
+                args.append("--proxy-pac-url=" + pac_script(
+                    [urlparse(self.base_url).hostname, "challenges.cloudflare.com"], exit_.proxy))
+            profile = str(self.cfg["buy_browser_profile"] or "%s_buy" % self.cfg["browser_profile"])
+            port = int(self.cfg["buy_browser_port"] or int(self.cfg["browser_port"]) + 1)
+            chrome = ChromeSession(chrome_executable(), profile, port, args)
+            chrome.start()
+            chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
+            self.buy_chrome, self.buy_chrome_exit = chrome, exit_
+            self.buy_thread = threading.current_thread()
+            LOG.info("buy browser started (exit %s)", exit_.name)
+        self._cookies_into_browser()
+        return self.buy_chrome.page
+
+    def stop_buy_browser(self) -> None:
+        if self.buy_chrome is None:
+            return
+        try:
+            self._cookies_from_browser()
+        except Exception:
+            LOG.exception("cannot read the buy browser's cookies")
+        try:
+            self.buy_chrome.stop()
+        finally:
+            self.buy_chrome = self.buy_chrome_exit = self.buy_thread = None
+            LOG.info("buy browser stopped")
+
+    def _cookies_into_browser(self) -> None:
+        cookies = []
+        for cookie in self.session.cookies:
+            if cookie.name == "cf_clearance" or "boil" not in (cookie.domain or ""):
+                continue
+            item = {"name": cookie.name, "value": cookie.value or "", "domain": cookie.domain,
+                    "path": cookie.path or "/", "secure": bool(cookie.secure)}
+            if cookie.expires:
+                item["expires"] = float(cookie.expires)
+            cookies.append(item)
+        if self.exit.cookie:
+            cookies.append({key: value for key, value in self.exit.cookie.items() if key in (
+                "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")})
+        if cookies:
+            self.buy_chrome.page.context.add_cookies(cookies)
+
+    def _cookies_from_browser(self) -> None:
+        """The browser's BOIL cookies back to the HTTP session (the login may
+        have been renewed); a clearance it passed on its own goes to its exit."""
+        if self.buy_chrome is None or not self.buy_chrome.running:
+            return
+        exit_ = self.buy_chrome_exit
+        for item in self.buy_chrome.page.context.cookies(self.base_url):
+            if item["name"] == "cf_clearance":
+                if exit_ is not None and str(item["value"]) != str((exit_.cookie or {}).get("value")):
+                    exit_.cookie, exit_.at, exit_.stale, exit_.renew_after = item, time.time(), False, None
+                    try:
+                        exit_.save()
+                    except OSError:
+                        LOG.exception("cannot save the clearance")
+                    if exit_ is self.exit:
+                        self._dress(self.session, exit_)
+                    if exit_.main:
+                        self._dress(self.public_session, exit_)
+                continue
+            self.session.cookies.set(item["name"], item["value"], domain=item["domain"], path=item["path"])
+        self._save_cookies()
+
+    def _bpage(self) -> SimpleNamespace:
+        """The page the buy browser is on, once it is loaded and past
+        Cloudflare's challenge (the browser passes that by itself). A block
+        page blocks the exit (the link stays armed, next try elsewhere)."""
+        page = self.buy_chrome.page
+        deadline = time.monotonic() + float(self.cfg["browser_challenge_seconds"])
+        challenged = False
+        while True:
+            try:
+                page.wait_for_load_state("domcontentloaded")
+                title, text = page.title(), page.content()
+            except Exception:  # navigating
+                title, text = "", ""
+            if re.search(r"attention required|access denied|blocked", title, re.I):
+                why = "浏览器下单时被拦：%s" % title
+                self.stop_buy_browser()
+                if self.exit_blocked(self.exit, why):
+                    raise ChallengeError(why)  # nothing ordered: next try through another exit
+                raise BlockedError(why)
+            if text and "just a moment" not in title.lower() and "<title>just a moment" not in text[:3000].lower():
+                break
+            if not challenged and text:
+                challenged = True
+                LOG.warning("buy browser: Cloudflare challenge on %s (exit %s), waiting", page.url, self.exit.name)
+            if time.monotonic() > deadline:
+                self.exit.stale = True
+                self.stop_buy_browser()
+                raise ChallengeError("Cloudflare challenge in the buy browser not passed in %gs"
+                                     % float(self.cfg["browser_challenge_seconds"]))
+            time.sleep(0.3)
+        self.last_page_at = time.monotonic()
+        LOG.debug("buy browser page: %s", page.url)
+        return SimpleNamespace(text=text, url=page.url, status_code=200, headers={})
+
+    def _bgoto(self, url: str, spacing: Any = None) -> SimpleNamespace:
+        page = self.buy_browser()
+        self.pace(spacing)
+        page.goto(urljoin(self.base_url, url), wait_until="domcontentloaded")
+        return self._bpage()
+
+    def _bclick(self, selector: str, arrived: Any, spacing: Any = None) -> SimpleNamespace:
+        """Click ``selector`` (spaced like a request) and wait for the page whose URL ``arrived`` accepts."""
+        page = self.buy_chrome.page
+        self.pace(self.spacing if spacing is None else spacing)
+        page.click(selector)
+        page.wait_for_url(arrived, wait_until="domcontentloaded")
+        return self._bpage()
+
+    def _add_to_cart_browser(self, pid: str, referer: Optional[str]) -> Optional[SimpleNamespace]:
+        """As add_to_cart, in the buy browser: the card's own 立即購買 on the
+        group page when it is open there, else its link."""
+        page = self.buy_browser()
+        if self.cart_dirty:
+            self._empty_cart_browser()
+        self.cart_dirty = True
+        self.sold_out = False
+        kind, value = classify_url(pid, self.base_url)
+        path = urlparse(str(value)).path.rstrip("/") if kind == "product" else ""
+        if path and referer and urlparse(page.url).path.rstrip("/") != urlparse(referer).path.rstrip("/"):
+            self._bgoto(referer, self.spacing)
+        link = page.query_selector('a.btn-order-now[href$="%s"], a[href$="%s"]' % (path, path)) if path else None
+        self.pace(self.spacing)
+        if link is not None:
+            link.click()
+            page.wait_for_url(lambda url: urlparse(url).path.rstrip("/") != urlparse(referer or "").path.rstrip("/"),
+                              wait_until="domcontentloaded")
+        else:
+            page.goto(cart_link(self.base_url, pid), wait_until="domcontentloaded")
+        response = self._bpage()
+        if "a=confproduct" in response.url:
+            return response
+        if OUT_OF_STOCK.search(BeautifulSoup(response.text, "lxml").get_text(" ", strip=True)):
+            LOG.info("pid %s out of stock", pid)
+            self.sold_out = True
+            self.cart_dirty = False
+        else:
+            LOG.info("pid %s: no configure page (%s)", pid, response.url)
+        return None
+
+    def _configure_browser(self, data: Dict[str, str], spacing: Any) -> str:
+        """Fill the configure page as conf_form chose (cycle first: the page
+        reloads its options for it), then 繼續. Errors shown, or ""."""
+        page = self.buy_chrome.page
+        form = "#frmConfigureProduct"
+        cycle = page.query_selector('%s select[name="billingcycle"]' % form)
+        if cycle is not None and cycle.input_value() != data.get("billingcycle"):
+            cycle.select_option(str(data["billingcycle"]))
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+        for key, value in data.items():
+            if key == "billingcycle":
+                continue
+            node = page.query_selector('%s [name="%s"]' % (form, key))
+            if node is None or not node.is_visible():
+                continue
+            if node.evaluate("node => node.tagName") == "SELECT":
+                if node.input_value() != value:
+                    node.select_option(str(value))
+            elif node.get_attribute("type") in (None, "text", "password") and not node.input_value() and value:
+                node.fill(str(value))
+        self.pace(spacing)
+        page.click("#btnCompleteProductConfig")  # 繼續
+        try:
+            page.wait_for_url(lambda url: "a=confproduct" not in url, wait_until="domcontentloaded",
+                              timeout=float(self.cfg["browser_step_timeout_seconds"]) * 1000)
+        except Exception:
+            shown = [node.inner_text().strip() for node in page.query_selector_all(
+                "#containerProductValidationErrors, .alert-danger") if node.is_visible()]
+            return " ".join(shown) or "繼續之后没有进入购物车"
+        return ""
+
+    def _apply_promo_browser(self, code: str) -> None:
+        page = self.buy_chrome.page
+        self.pace(self.spacing)
+        page.fill("#inputPromotionCode", code)
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.click('button[name="validatepromo"]')
+        response = self._bpage()
+        for node in BeautifulSoup(response.text, "lxml").select(".alert-warning, .alert-danger, .alert-success"):
+            if "w-hidden" not in (node.get("class") or []):
+                LOG.info("promo code %s: %s", code, node.get_text(" ", strip=True)[:200])
+
+    def _submit_browser(self, name: str, accept_tos: bool) -> Optional[SimpleNamespace]:
+        """完成訂購 on the checkout page: the balance applied, the TOS box
+        ticked (unless a TOS probe). Waits like the HTTP checkout: a TG after
+        checkout_alert_seconds, up to checkout_wait_seconds. A challenge after
+        the click is passed by the browser (BOIL did not get it)."""
+        page = self.buy_chrome.page
+        credit = page.query_selector("#useCreditOnCheckout")
+        if credit is not None and not credit.is_checked():
+            credit.check()
+        tos = page.query_selector("#accepttos")
+        if tos is not None and tos.is_checked() != accept_tos:
+            tos.set_checked(accept_tos, force=True)
+        self.pace(self.spacing)
+        started = time.monotonic()
+        page.click("#btnCompleteOrder")
+        alerted = False
+        while "a=checkout" in page.url:
+            waited = time.monotonic() - started
+            shown = [node.inner_text().strip() for node in page.query_selector_all(
+                ".checkout-error-feedback, .alert-danger") if node.is_visible() and node.inner_text().strip()]
+            if shown or waited >= float(self.cfg["checkout_wait_seconds"]):
+                break
+            if not alerted and waited >= float(self.cfg["checkout_alert_seconds"]):
+                alerted = True
+                self.notify(
+                    "⏳ <b>BOIL 结账 %d 秒没有回应，请马上手动接手</b>\n%s\n"
+                    "先看账单页，有新账单就付那张，别再下一单：%s"
+                    % (int(self.cfg["checkout_alert_seconds"]), html.escape(name),
+                       html.escape(urljoin(self.base_url, "clientarea.php?action=invoices"))))
+            time.sleep(0.2)
+        response = self._bpage()
+        self._cookies_from_browser()
+        return response
+
+    def _empty_cart_browser(self) -> None:
+        """清空購物車 and its 是 in the buy browser."""
+        page = self.buy_chrome.page
+        spacing = self.cfg["order_spacing_seconds"]
+        view = self._bgoto("cart.php?a=view", spacing)
+        if not cart_is_empty(view.text):
+            self.pace(spacing)
+            page.click("#btnEmptyCart")
+            with page.expect_navigation(wait_until="domcontentloaded"):
+                page.click("#modalEmptyCart button.btn-primary")  # 是
+            if not cart_is_empty(self._bpage().text):
+                raise RuntimeError("购物车没清空")
+        self.cart_dirty = False
 
     # -- one product ---------------------------------------------------------
     def miss(self, pid: str, name: str, target: Dict[str, Any], rule: str, cap: float,
@@ -1601,6 +1898,8 @@ class BoilAutoBuyer:
 
     def add_to_cart(self, pid: str, referer: Optional[str] = None) -> Optional[requests.Response]:
         """Put ``pid`` in an empty cart; its configure page, or None (not orderable)."""
+        if self.browser_mode:
+            return self._add_to_cart_browser(pid, referer)
         if self.cart_dirty:
             self.empty_cart()
         self.cart_dirty = True
@@ -1617,6 +1916,9 @@ class BoilAutoBuyer:
         return None
 
     def apply_promo(self, code: str, token: str) -> None:
+        if self.browser_mode:
+            self._apply_promo_browser(code)
+            return
         view = urljoin(self.base_url, "cart.php?a=view")
         reply = self.request("POST", "cart.php?a=view", spacing=self.spacing, referer=view,
                              data={"token": token, "promocode": code, "validatepromo": "true"})
@@ -1670,17 +1972,26 @@ class BoilAutoBuyer:
                 continue
             data["i"] = data.get("i") or parse_qs(urlparse(response.url).query).get("i", ["0"])[0]
             # The page's own steps: the configure form (ajax), the cart, checkout.
-            reply = self.request("POST", "cart.php?a=confproduct", referer=response.url,
-                                 spacing=self.spacing if quiet else self.cfg["configure_spacing_seconds"],
-                                 headers={"X-Requested-With": "XMLHttpRequest"}, data=dict(data, ajax="1"))
-            errors = BeautifulSoup(reply.text, "lxml").get_text(" ", strip=True)
+            configure_spacing = self.spacing if quiet else self.cfg["configure_spacing_seconds"]
+            if self.browser_mode:
+                errors = self._configure_browser(data, configure_spacing)
+            else:
+                reply = self.request("POST", "cart.php?a=confproduct", referer=response.url, spacing=configure_spacing,
+                                     headers={"X-Requested-With": "XMLHttpRequest"}, data=dict(data, ajax="1"))
+                errors = BeautifulSoup(reply.text, "lxml").get_text(" ", strip=True)
             if errors:
                 self.empty_cart()
                 return self.order_failed(pid, name, "配置被拒：%s" % errors[:200])
-            view = self.request("GET", "cart.php?a=view", spacing=self.spacing, referer=response.url)
+            if self.browser_mode:
+                view = self._bpage()  # the configure page went on to the cart by itself
+            else:
+                view = self.request("GET", "cart.php?a=view", spacing=self.spacing, referer=response.url)
             if code:
                 self.apply_promo(code, data.get("token", ""))
-            page = self.request("GET", "cart.php?a=checkout", spacing=self.spacing, referer=view.url)
+            if self.browser_mode:
+                page = self._bclick("#checkout", lambda url: "a=checkout" in url)  # 結帳
+            else:
+                page = self.request("GET", "cart.php?a=checkout", spacing=self.spacing, referer=view.url)
             form, totals = checkout_form(page.text, accept_tos=(mode != "tos"))
             total, balance = totals["total"], totals["balance"]
             label = info["cycles"].get(cycle, cycle) + (" · 优惠码 %s" % code if code else "")
@@ -1700,11 +2011,10 @@ class BoilAutoBuyer:
                 misses.append("%s：今日总价 $%.2f，折合每月 $%.2f" % (label, total, per_month))
                 self.empty_cart()
                 continue
-            # SeedNet first: while it is not bought, Japan/USA must leave
-            # enough to pay SeedNet's annual cap (nothing unpaid holds stock).
-            reserve = max((float(t["annual_only_month"]) * 12 for t in self.targets
-                           if t["key"] not in self.done and not t.get("need_balance")), default=0.0) \
-                if target.get("need_balance") else 0.0
+            # SeedNet first: while it is not bought and the same sale sells
+            # it, Japan/USA and the box must leave enough to pay SeedNet's
+            # annual cap (nothing unpaid holds stock).
+            reserve = self.reserve_for(target, total, balance, pid, referer)
             if (balance is not None and balance + 0.005 < total + reserve) or (target.get("need_balance") and balance is None):
                 # BOIL takes stock only at payment: an order the balance can't
                 # pay holds nothing. Keep the link armed: bought once topped up.
@@ -1734,8 +2044,11 @@ class BoilAutoBuyer:
                 self.empty_cart()
                 return OrderResult.WAIT
             if mode == "tos":
-                result = self.request("POST", "cart.php?a=checkout", spacing=self.spacing, data=form,
-                                      referer=urljoin(self.base_url, "cart.php?a=checkout"))
+                if self.browser_mode:
+                    result = self._submit_browser(name, accept_tos=False)
+                else:
+                    result = self.request("POST", "cart.php?a=checkout", spacing=self.spacing, data=form,
+                                          referer=urljoin(self.base_url, "cart.php?a=checkout"))
                 refused = "a=checkout" in result.url and invoice_id(result.url, result.text) is None
                 error = BeautifulSoup(result.text, "lxml").select_one(".checkout-error-feedback, .alert-danger")
                 print("TOS probe: refused=%s url=%s error=%r" % (
@@ -1744,6 +2057,43 @@ class BoilAutoBuyer:
                 return OrderResult.WAIT
             return self.checkout(pid, name, label, form, total, balance, target)
         return self.miss(pid, name, target, rule, cap, "；".join(misses) or "周期选不上", quiet)
+
+    def reserve_for(self, target: Dict[str, Any], total: float, balance: Optional[float],
+                    pid: str, referer: Optional[str]) -> float:
+        """What a need_balance target (Japan/USA, the box) must leave in the
+        balance: SeedNet's annual cap, only while SeedNet is not bought AND
+        this sale sells it too (user, 2026-12-11: a sale is one announcement;
+        box only -> the box is bought; box + annual -> annual first). The
+        sale's cards: from the group page just read (``sale_keys``), else
+        its public group page is read once, only when it matters."""
+        if not target.get("need_balance"):
+            return 0.0
+        caps = {t["key"]: float(t["annual_only_month"]) * 12 for t in self.targets
+                if t["key"] not in self.done and not t.get("need_balance")}
+        if not caps or (balance is not None and balance + 0.005 >= total + max(caps.values())):
+            return max(caps.values(), default=0.0)  # enough either way
+        keys = self.sale_keys
+        if keys is None:
+            kind, value = classify_url(referer or pid, self.base_url)
+            group = (urlparse(str(value)).path.strip("/").split("/")[1] if kind == "product"
+                     else value if kind == "group" else str(self.cfg["sale_groups"][0]))
+            keys = set()
+            try:
+                page = self.request("GET", urljoin(self.base_url, "store/%s" % group),
+                                    spacing=self.spacing, public=True)
+                for card in self.parser.parse_category(page.text, page.url, group):
+                    found = match_target("%s %s" % (card.name, card.metadata.get("description") or ""), self.cfg)
+                    if found is not None:
+                        keys.add(found["key"])
+            except BlockedError:
+                raise
+            except Exception:
+                LOG.exception("cannot read the sale group %s; keeping SeedNet's money", group)
+                keys = set(caps)
+            self.sale_keys = keys
+        reserve = max((cap for key, cap in caps.items() if key in keys), default=0.0)
+        LOG.info("%s: sale sells %s; leaves $%.0f for SeedNet", target["key"], sorted(keys) or "-", reserve)
+        return reserve
 
     def checkout(self, pid: str, name: str, cycle_label: str, form: Dict[str, str],
                  total: float, balance: Optional[float], target: Dict[str, Any]) -> str:
@@ -1754,6 +2104,9 @@ class BoilAutoBuyer:
             known = self.newest_invoice(self.spacing)
         self.known_invoice = None
         self.beat(state="ordering", detail="正在下单 %s" % name)
+        if self.browser_mode:
+            response = self._submit_browser(name, accept_tos=True)
+            return self._after_checkout(pid, name, cycle_label, response, known, total, balance, target)
         self.pace(self.spacing)  # the submit waits like any other step
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         alerted = False
@@ -1791,6 +2144,10 @@ class BoilAutoBuyer:
                 raise
         pool.shutdown(wait=False)
         self.last_page_at = time.monotonic()
+        return self._after_checkout(pid, name, cycle_label, response, known, total, balance, target)
+
+    def _after_checkout(self, pid: str, name: str, cycle_label: str, response: Any, known: Optional[int],
+                        total: float, balance: Optional[float], target: Dict[str, Any]) -> str:
         self._save_cookies()
         invoice = invoice_id(response.url, response.text) if response is not None else None
         if invoice is None:
@@ -2024,6 +2381,7 @@ class BoilAutoBuyer:
     def attempt(self, url: str, quiet: bool = False, spacing: Optional[float] = None,
                 monitor_only: bool = False) -> str:
         self.pick_exit()
+        self.sale_keys = None
         kind, value = classify_url(url, self.base_url)
         if kind == "group" and value:
             # Refresh line: read the group logged out.
@@ -2040,6 +2398,10 @@ class BoilAutoBuyer:
                     # Targets in config order; annual cards (likely annual-only) first.
                     matching.append(((order[target["key"]], card.billing_cycle != "annually"), card))
             matching = [card for _, card in sorted(matching, key=lambda item: item[0])]
+            # Every target this sale sells, in stock or not (see reserve_for).
+            self.sale_keys = {found["key"] for found in (
+                match_target("%s %s" % (card.name, card.metadata.get("description") or ""), self.cfg)
+                for card in cards) if found is not None}
             LOG.info("group %s: %d cards, %d matching", value, len(cards), len(matching))
             bought = False
             pending = False
@@ -2061,8 +2423,15 @@ class BoilAutoBuyer:
                         self.presale_started(card.product_id, card.name, url)
                     continue
                 if not opened:
-                    # Buy line: open the group logged in, then click the card.
-                    self.request("GET", url, spacing=self.cfg["order_spacing_seconds"])
+                    # Buy line: open the group logged in, then click the card
+                    # (an old cart is emptied before, not between the two).
+                    if self.browser_mode:
+                        self.buy_browser()
+                    self.empty_cart()
+                    if self.browser_mode:
+                        self._bgoto(url, self.cfg["order_spacing_seconds"])
+                    else:
+                        self.request("GET", url, spacing=self.cfg["order_spacing_seconds"])
                     opened = True
                 result = self.order(key, quiet=quiet, referer=url)
                 if result == OrderResult.BOUGHT:
@@ -2468,6 +2837,8 @@ class BoilAutoBuyer:
                 if near and not self.near_sale:
                     self.presale_signal()
                 self.near_sale = near
+                if self.buy_chrome is not None and not near:
+                    self.stop_buy_browser()
                 self.go_home()
                 if self.armed:
                     if self.poll_armed():
@@ -2484,6 +2855,7 @@ class BoilAutoBuyer:
                 # Triggers are looked for more often while a sale may be near.
                 time.sleep(0.2 if self.rushing() or alert_every(str(self.cfg["alert_file"])) else 1)
         finally:
+            self.stop_buy_browser()
             self.beat(state="stopped", detail="进程已退出")
         return 0
 
@@ -2551,7 +2923,22 @@ class BoilAutoBuyer:
         self.done = {}
         if getattr(self.args, "cycle", None):
             self.force_cycle = str(self.args.cycle)
-        print("result:", self.order(pid, mode=mode))
+        if self.browser_mode:
+            self.buy_browser()  # warm, as when a sale may be near: not timed
+        started = time.monotonic()
+        referer = getattr(self.args, "referer", None)
+        try:
+            if referer:  # as attempt(): the group first, logged in, then its card
+                self.empty_cart()
+                if self.browser_mode:
+                    self._bgoto(referer, self.cfg["order_spacing_seconds"])
+                else:
+                    self.request("GET", referer, spacing=self.cfg["order_spacing_seconds"])
+            print("result:", self.order(pid, mode=mode, referer=referer))
+        finally:
+            print("order flow took %.1fs (%s)" % (time.monotonic() - started,
+                                                 "browser" if self.browser_mode else "http"))
+            self.stop_buy_browser()
         return 0
 
 
@@ -2564,6 +2951,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run-url", help="run the order flow on this PUBLIC product up to the checkout page, then empty the cart")
     parser.add_argument("--tos-probe-url", help="like --dry-run-url, then submit checkout WITHOUT the TOS box (WHMCS refuses; no order)")
     parser.add_argument("--cycle", help="with --dry-run-url / --tos-probe-url: billing cycle to test (public test items may lack annually)")
+    parser.add_argument("--order-mode", choices=["http", "browser"],
+                        help="with --dry-run-url / --tos-probe-url: place the order this way (default: the config's)")
+    parser.add_argument("--referer", help="with --dry-run-url / --tos-probe-url: the group page the card is on (opened first)")
     parser.add_argument("--exit", help="with --dry-run-url / --tos-probe-url: start the buy line on this exit (main or a backup's name)")
     parser.add_argument("--check-exits", action="store_true",
                         help="logged out, per exit: shop page, Chromium challenge, cart page over HTTP; then exit")
