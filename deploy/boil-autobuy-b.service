@@ -1,6 +1,6 @@
 [Unit]
 Description=BOILCLOUD auto-buyer, account B (same rules as boil-autobuy; woken by fac-tg-watch and the boilcloud_sale provider)
-After=network-online.target boil-exit-pqstw.service boil-exit-tw61.service
+After=network-online.target boil-exit-tw61.service
 Wants=network-online.target
 
 [Service]

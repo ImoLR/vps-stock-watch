@@ -1040,11 +1040,12 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   `boil-autobuy-b.service` = `--account b`，配置是 `boil_autobuy.accounts.b` 叠在主配置上（自己的登录文件
   `data/boil_b_account.env`（不进 git）、cookie、标记、优惠码、触发队列、浏览器 profile / 端口 9296、通行证文件）。
   TG 每条消息前面标 `[A号]` / `[B号]`，/autobuy 菜单里是两个抢购程序（boil、boil_b）。
-  - 出口：平时走 PQS TW（`boil-exit-pqstw.service` → :1091，HiNet）。
+  - 出口（2026-12-15 起，用户）：只走朋友订阅里的 61.61.100.10（AS9919 桃园），TW-4789 → :1092，
+    没有备用（同 IP 的 TW-4876 → :1093 12-15 已从订阅里消失），`boil-exit-tw61.service`（xray，配置 `/etc/boil-exit-tw61/config.json`，
+    0600，含订阅 UUID，不进 git）。订阅流量有限（12-15 约剩 1.6 GB / 3 GB），B 平时休眠，只在抢购时用。
+    12-11～12-14 B 平时走 PQS TW（`boil-exit-pqstw.service` → :1091）；PQS 现在只给抽奖号 C 用。
     PQS 是线上 FLVX 落地机，所以 key（`id_ed25519_boil_b`）限制成只能连 `cloud.boil.network:443` 和
-    `challenges.cloudflare.com:443`（Chromium 过验证要用第二个，少了它浏览器过不了）。备用是朋友订阅里的
-    61.61.100.10（AS9919 桃园，TW-4789 → :1092，同 IP 的 TW-4876 → :1093 手动备用），`boil-exit-tw61.service`（xray，
-    配置 `/etc/boil-exit-tw61/config.json`，0600，含订阅 UUID，不进 git）。
+    `challenges.cloudflare.com:443`（浏览器过验证要用第二个）。
   - 触发扇出：TG 中继和 boilcloud_sale 的 `autobuy_trigger_dir` 是列表，每个触发给每个账号的队列各放一份（抢购程序读完就删）。
   - **休眠（2026-12-12 起，用户；以后加的账号也一样）**：`dormant: true`。平时对 BOIL 一个请求都不发：不续通行证、
     不查登录，启动时和 09:05 夜间暂停结束时也不续不查（启动只发一条「已启动（休眠）」TG，09:05 不发）。只有 A 号的 HK99U
