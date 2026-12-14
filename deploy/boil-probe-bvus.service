@@ -1,0 +1,13 @@
+[Unit]
+Description=SOCKS exit for the BOIL probe group (boilcloud_sale, standby pool): SSH -D to BestVM US 155.254.127.160, key limited to cloud.boil.network:443
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1099 -i /root/.ssh/id_ed25519_boil_probe -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@155.254.127.160
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

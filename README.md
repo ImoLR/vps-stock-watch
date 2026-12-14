@@ -133,12 +133,18 @@ BOIL 的节日款以往都在 TG 频道发链接：隐藏分组 `festive-offer` 
 1. `boilcloud_sale` Provider 每 150 秒（2026-12-07 起，原来 300 秒）请求一次 `https://cloud.boil.network/store/festive-offer`。
    - **探寻组**（2026-12-07 起，用户定）：不走抢购线路。`probe_exits` 两个出口（AWS HK :1086、BestVM HK 年付 :1087）
      轮流各查一轮，所以页面每 2.5 分钟查一次，每个 IP 还是 5 分钟一次（`probe_exit_gap_seconds: 290`）。出口失败
-     （隧道断、超时：10 分钟后再试；403/Cloudflare 验证：60 分钟）就由 `probe_standby`（BestVM HK 标准 :1088）
-     顶上，坏了、恢复了都发 TG。只剩一个出口时改成 5 分钟一次（跳过的那轮不发请求，沿用上一轮结果）；三台都不通才用
-     `proxy`（TCS SeedNet 抢购线路）每 5 分钟查一次，这时不再从本机直连。BOIL 自己报错（5xx 等）不算出口的错。
-     隧道是 newbox104 上的 `boil-probe-aws` / `boil-probe-hkyr` / `boil-probe-hkstd.service`（ssh -D，key
-     `id_ed25519_boil_probe` 在对方 authorized_keys 里限定只能转发到 `cloud.boil.network:443`，三台上不放程序；
-     三台的 fail2ban `ignoreip` 加了 newbox104，那边是 aggressive + 永久封，`ssh-keyscan` 一下就会被封）。
+     （超时：10 分钟后再试；403/Cloudflare 验证：60 分钟）就由 `probe_standby` 后备池里按顺序第一台能用的顶上，
+     坏了、恢复了都发 TG（消息里写现在谁在轮班、后备还剩几台）。后备池（2026-12-14 起，用户定）= 全部 Akari 机器
+     （BestVM + DataWave），近的在前：BestVM HK 标准 :1088、DataWave HK2 :1094、BestVM TW :1096、DataWave TW :1095、
+     BestVM JP B :1097、BestVM SG :1098、BestVM US :1099、BestVM DE :1100。探寻出口走 IPv4 还是 IPv6 都可以
+     （只有抢购线路要求 IPv4）。每轮先检查本机各隧道端口（不发 BOIL 请求），没在监听的直接跳过，断满 10 分钟发 TG
+     （`probe_tunnel_alert_seconds`），恢复再发一次；ssh 重连的二十几秒不报。只剩一个出口时改成 5 分钟一次（跳过的
+     那轮不发请求，沿用上一轮结果）；全部不通就不查了，只靠 BOIL 的 TG 频道。**探寻组永远不用抢购线路**（TCS
+     SeedNet 等，用户 2026-12-14：当天那些 IP 留给抢购），也不从本机直连。BOIL 自己报错（5xx 等）不算出口的错。
+     隧道是 newbox104 上的 `deploy/boil-probe-*.service`（ssh -D，key `id_ed25519_boil_probe` 在对方
+     authorized_keys 里限定只能转发到 `cloud.boil.network:443`，对方机器上不放程序；host key 从 fleet 会话里读出来
+     钉在 known_hosts；这些机器的 fail2ban `ignoreip` 都加了 newbox104 的 IPv4 和 IPv6 /64，那边是 aggressive +
+     永久封，`ssh-keyscan` 一下就会被封）。
      活动页不需要登录，也不经过 Cloudflare 验证（验证只挂在 cart.php 上），纯 HTTP 就能读。
    - 分组本身记成伪商品 `category:festive-offer`：空分组（“不包含任何可見的產品”）为未开放，
      出现商品卡时推送“活动分类已开放”，并写明该分组是否已出现在商城侧栏菜单里（出现才算公开）。

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import socket
 import time
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -32,10 +33,14 @@ class ProbeExit:
         self.name = str(item["name"])
         proxy = str(item["proxy"]).replace("socks5://", "socks5h://", 1)  # DNS at the exit
         self.proxies = {"http": proxy, "https": proxy}
-        self.role = role  # "probe" (takes turns), "standby", "last" (the buy line)
+        parts = urlsplit(proxy)
+        self.address = (parts.hostname or "127.0.0.1", parts.port or 1080)  # the local tunnel port
+        self.role = role  # "probe" (takes turns) or "standby"
         self.last_used = float("-inf")
         self.down_until = float("-inf")
         self.down = False
+        self.tunnel_down_since: Optional[float] = None  # local SOCKS port closed since
+        self.tunnel_told = False
 
     def __repr__(self) -> str:
         return "ProbeExit(%s)" % self.name
@@ -76,15 +81,13 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         self._sleep: Callable[[float], None] = time.sleep
         # Probe group (user, 2026-12-07): ``probe_exits`` take turns, one per
         # round, so each IP polls every 2 rounds; a failed one is replaced by
-        # ``probe_standby``; only when every probe exit is down does ``proxy``
-        # (the buy line) poll. No direct requests from this host then.
+        # the first working exit of the ``probe_standby`` pool, in its order
+        # (user, 2026-12-14: every BestVM/DataWave box). The buy line
+        # (``proxy``) is never used here, nor this host directly: with every
+        # exit down the page is not read (only BOIL's TG channel is left).
         self._exits = [ProbeExit(item, "probe") for item in config.get("probe_exits") or []]
         self._standby = [ProbeExit(item, "standby") for item in config.get("probe_standby") or []]
-        self._last_resort: Optional[ProbeExit] = None
-        if self._exits and self.proxy:
-            self._last_resort = ProbeExit(
-                {"name": config.get("last_resort_name") or "抢购线路", "proxy": self.proxy}, "last"
-            )
+        self._tunnel_open: Callable[[ProbeExit], bool] = self._port_listening
         self._slot = 0
         self._exit: Optional[ProbeExit] = None  # the exit of the running round
         self._last_products: Optional[List[Product]] = None
@@ -115,6 +118,7 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         if not self._exits:
             return self._fetch_round()
         slot, self._slot = self._slot, self._slot + 1
+        self._check_tunnels()
         tried: List[ProbeExit] = []
         error: Optional[ExitFault] = None
         while True:
@@ -149,7 +153,8 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         return float(self.config.get("probe_exit_gap_seconds", 290))
 
     def _free(self, item: ProbeExit, now: float, tried: List[ProbeExit]) -> bool:
-        return item not in tried and now >= item.down_until and now - item.last_used >= self._gap()
+        return (item not in tried and item.tunnel_down_since is None
+                and now >= item.down_until and now - item.last_used >= self._gap())
 
     def _pick_exit(self, slot: int, tried: List[ProbeExit]) -> Optional[ProbeExit]:
         now = self._clock()
@@ -158,11 +163,57 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         for item in [own] + self._standby + others:
             if self._free(item, now, tried):
                 return item
-        group = self._exits + self._standby
-        if self._last_resort and all(item.down for item in group):
-            if self._free(self._last_resort, now, tried):
-                return self._last_resort
         return None
+
+    @staticmethod
+    def _port_listening(item: ProbeExit) -> bool:
+        try:
+            with socket.create_connection(item.address, timeout=1.0):
+                return True
+        except OSError:
+            return False
+
+    def _check_tunnels(self) -> None:
+        """Skip exits whose ssh tunnel is not listening (no BOIL request needed).
+
+        A restart takes ~20 s, so TG only after ``probe_tunnel_alert_seconds``
+        down, then once when it is back.
+        """
+        now = self._clock()
+        after = float(self.config.get("probe_tunnel_alert_seconds", 600))
+        for item in self._exits + self._standby:
+            if self._tunnel_open(item):
+                if item.tunnel_down_since is not None:
+                    item.tunnel_down_since = None
+                    if item.tunnel_told:
+                        item.tunnel_told = False
+                        self._tell("✅ <b>BOIL 探寻节点「%s」隧道恢复了</b>\n%s" % (item.name, self._plan()))
+                continue
+            if item.tunnel_down_since is None:
+                LOG.warning("boilcloud_sale: tunnel of exit %s is not listening", item.name)
+                item.tunnel_down_since = now
+            elif not item.tunnel_told and now - item.tunnel_down_since >= after:
+                item.tunnel_told = True
+                self._tell("⚠️ <b>BOIL 探寻节点「%s」隧道断了 %d 分钟</b>\n先跳过它。%s"
+                           % (item.name, round((now - item.tunnel_down_since) / 60), self._plan()))
+
+    def _usable(self, item: ProbeExit) -> bool:
+        return not item.down and item.tunnel_down_since is None
+
+    def _plan(self) -> str:
+        """Who polls now: the working probe exits, each failed one replaced by
+        the next working standby."""
+        live = [item for item in self._exits if self._usable(item)]
+        spare = [item for item in self._standby if self._usable(item)]
+        need = len(self._exits) - len(live)
+        crew, spare = live + spare[:need], spare[need:]
+        left = "后备还剩 %d 台。" % len(spare)
+        if len(crew) >= 2:
+            return "现在由%s轮班，照常每 %g 分钟查一次。%s" % (
+                "".join("「%s」" % item.name for item in crew), self.interval / 60, left)
+        if crew:
+            return "暂时只剩「%s」，页面改成每 %d 分钟查一次。" % (crew[0].name, round(self._gap() / 60))
+        return "探寻节点全部不通，活动页暂时查不到，只能靠 BOIL 的 TG 频道。"
 
     def _exit_failed(self, item: ProbeExit, exc: ExitFault) -> None:
         LOG.warning("boilcloud_sale: exit %s failed: %s", item.name, exc)
@@ -174,31 +225,14 @@ class BoilcloudSaleProvider(BoilcloudProvider):
         if item.down:
             return  # already told; it failed its retry
         item.down = True
-        if item.role == "last":
-            self._tell("🚨 <b>BOIL 探寻：抢购线路（%s）也不通</b>\n%s\n活动页暂时查不到，只能靠 BOIL 的 TG 频道。"
-                       % (item.name, exc.reason))
-            return
-        live = [other for other in self._exits + self._standby if not other.down]
-        if len(live) >= 2:
-            plan = "现在由%s轮班，照常每 %g 分钟查一次。" % (
-                "".join("「%s」" % other.name for other in live[:2]), self.interval / 60)
-        elif live:
-            plan = "暂时只剩「%s」，页面改成每 %d 分钟查一次。" % (live[0].name, round(self._gap() / 60))
-        elif self._last_resort:
-            plan = "探寻节点全部不通，临时改用%s每 %d 分钟查一次。" % (
-                self._last_resort.name, round(self._gap() / 60))
-        else:
-            plan = "探寻节点全部不通，活动页暂时查不到，只能靠 BOIL 的 TG 频道。"
         self._tell("⚠️ <b>BOIL 探寻节点「%s」出问题</b>\n%s，%d 分钟后再试。\n%s"
-                   % (item.name, exc.reason, round(pause / 60), plan))
+                   % (item.name, exc.reason, round(pause / 60), self._plan()))
 
     def _exit_ok(self, item: ProbeExit) -> None:
         if not item.down:
             return
         item.down = False
         item.down_until = float("-inf")
-        if item.role == "last":
-            return
         self._tell("✅ <b>BOIL 探寻节点「%s」恢复了</b>，回到正常轮班。" % item.name)
 
     def _tell(self, text: str) -> None:

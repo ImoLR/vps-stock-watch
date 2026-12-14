@@ -427,11 +427,15 @@ providers:
     autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers]  # accounts A, B
     # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
     # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
-    # A failed exit (tunnel down / timeout: retried after 10 min; 403 or
-    # challenge: 60 min) is replaced by the standby; TG on each failure and
-    # recovery. With one exit left the page is read every 5 min. Only when all
-    # three are down does `proxy` (TCS SeedNet, the buy line) poll, every 5 min.
-    # Tunnels: boil-probe-aws/-hkyr/-hkstd.service (ssh -D, key limited to
+    # A failed exit (timeout: retried after 10 min; 403 or challenge: 60 min)
+    # is replaced by the first working standby, in list order; TG on each
+    # failure and recovery. Every round the local tunnel ports are checked (no
+    # BOIL request): a closed one is skipped, TG after 10 min and when back.
+    # 2026-12-14 (user): the standby pool is every Akari box (BestVM +
+    # DataWave), nearest first; IPv4 or IPv6 exit both fine here. The buy
+    # lines (TCS SeedNet etc.) are never used for probing: no `proxy` here,
+    # and with every exit down the page is not read (BOIL's TG channel only).
+    # Tunnels: deploy/boil-probe-*.service (ssh -D, key limited to
     # cloud.boil.network:443, no code on those hosts).
     interval_seconds: 150
     probe_exits:
@@ -439,11 +443,17 @@ providers:
       - {name: BestVM HK 年付, proxy: "socks5://127.0.0.1:1087"}
     probe_standby:
       - {name: BestVM HK 标准, proxy: "socks5://127.0.0.1:1088"}
+      - {name: DataWave HK2, proxy: "socks5://127.0.0.1:1094"}
+      - {name: BestVM TW, proxy: "socks5://127.0.0.1:1096"}
+      - {name: DataWave TW, proxy: "socks5://127.0.0.1:1095"}
+      - {name: BestVM JP B, proxy: "socks5://127.0.0.1:1097"}
+      - {name: BestVM SG, proxy: "socks5://127.0.0.1:1098"}
+      - {name: BestVM US, proxy: "socks5://127.0.0.1:1099"}
+      - {name: BestVM DE, proxy: "socks5://127.0.0.1:1100"}
     probe_exit_gap_seconds: 290
     probe_exit_retry_seconds: 600
     probe_exit_block_seconds: 3600
-    proxy: socks5://127.0.0.1:1082  # boil-egress.service (TCS SeedNet): last resort only
-    last_resort_name: 抢购线路（台湾 SeedNet）
+    probe_tunnel_alert_seconds: 600
     alert_file: data/autobuy/boil_alert.json  # sale page opened / emptied -> TG pull window
     # 2026-11-11 (user): kept only to wake the BOIL buyer. The one alert left
     # is festive-offer opening or closing (the hidden-link heads-up); cards,

@@ -217,15 +217,16 @@ class ProbeGroupTest(unittest.TestCase):
         self.item = provider(
             feed_every_rounds=100,
             interval_seconds=150,
-            proxy="socks5://127.0.0.1:1082",
-            last_resort_name="抢购线路",
             probe_exits=[{"name": "A", "proxy": "socks5://127.0.0.1:1086"},
                          {"name": "B", "proxy": "socks5://127.0.0.1:1087"}],
-            probe_standby=[{"name": "S", "proxy": "socks5://127.0.0.1:1088"}],
+            probe_standby=[{"name": "S", "proxy": "socks5://127.0.0.1:1088"},
+                           {"name": "T", "proxy": "socks5://127.0.0.1:1094"}],
         )
         self.item._clock = lambda: self.now
         self.item._rounds = 1  # no feed probe in these rounds
         self.item.notify = self.sent.append
+        self.closed = set()   # tunnel ports not listening at all
+        self.item._tunnel_open = lambda exit: str(exit.address[1]) not in self.closed
         self.broken = set()   # exit ports whose tunnel is down
         self.blocked = set()  # exit ports that get a 403
         self.used = []
@@ -262,6 +263,7 @@ class ProbeGroupTest(unittest.TestCase):
         self.assertIn("「A」出问题", self.sent[0])
         self.assertIn("连不上", self.sent[0])
         self.assertIn("「B」「S」轮班", self.sent[0])
+        self.assertIn("后备还剩 1 台", self.sent[0])
         self.assertEqual(len(self.sent), 1)
         # 10 min later A is retried in its slot; it works again.
         self.broken.clear()
@@ -270,28 +272,61 @@ class ProbeGroupTest(unittest.TestCase):
         self.assertIn("「A」恢复了", self.sent[-1])
         self.assertEqual(self.ports(2), ["1087", "1086"])
 
-    def test_one_exit_left_polls_every_other_round(self):
+    def test_next_standby_steps_up_when_the_first_one_fails_too(self):
         self.blocked.update({"1086", "1088"})
-        self.round()  # A blocked -> S blocked -> B (gap free at start)
-        self.assertEqual(len(self.sent), 2)
+        self.round()  # A blocked -> S blocked -> T
+        self.assertEqual(self.used, ["1086", "1088", "1094"])
         self.assertIn("HTTP 403", self.sent[0])
         self.assertIn("60 分钟", self.sent[0])
-        self.assertIn("只剩「B」", self.sent[1])
+        self.assertIn("「B」「S」轮班", self.sent[0])
+        self.assertIn("「B」「T」轮班", self.sent[1])
+        self.assertIn("后备还剩 0 台", self.sent[1])
+        self.assertEqual(self.ports(4), ["1087", "1094", "1087", "1094"])
+
+    def test_one_exit_left_polls_every_other_round(self):
+        self.blocked.update({"1086", "1088", "1094"})
+        self.round()  # A, S, T blocked -> B (gap free at start)
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn("只剩「B」", self.sent[2])
         # B polled < 5 min ago and nothing else is up: the round is skipped.
         self.assertEqual(self.ports(1), [])
         self.assertTrue(self.item.last_scan_stats.get("skipped"))
         self.assertEqual(self.ports(3), ["1087", "1087"])
 
-    def test_buy_line_only_when_all_three_are_down(self):
-        self.broken.update({"1086", "1087", "1088"})
-        products = self.round()
-        self.assertEqual(self.used, ["1086", "1088", "1087", "1082"])
-        self.assertEqual(products[0].product_id, "category:%s" % SLUG)
+    def test_all_exits_down_never_falls_back_to_another_line(self):
+        self.broken.update({"1086", "1087", "1088", "1094"})
+        with self.assertRaises(FetchError):
+            self.round()
+        self.assertEqual(self.used, ["1086", "1088", "1094", "1087"])
         self.assertIn("全部不通", self.sent[-1])
-        self.assertIn("抢购线路", self.sent[-1])
-        # Next round: everything still resting, the buy line waits its 5 min.
-        self.assertEqual(self.ports(1), [])
-        self.assertEqual(self.ports(1), ["1082"])
+        self.assertIn("TG 频道", self.sent[-1])
+        # Everything rests: no request at all.
+        self.used = []
+        for _ in range(2):
+            with self.assertRaises(FetchError):
+                self.round()
+        self.assertEqual(self.used, [])
+
+    def test_closed_tunnel_is_skipped_without_a_request(self):
+        self.closed.add("1088")  # S's ssh tunnel is not listening
+        self.round()  # A
+        self.broken.add("1086")
+        self.assertEqual(self.ports(2), ["1087", "1086", "1094"])  # T steps up, S skipped
+        self.assertNotIn("1088", self.used)
+        self.assertEqual(len(self.sent), 1)  # only A's failure; S is not 10 min down yet
+        self.assertIn("「B」「T」轮班", self.sent[0])
+        self.ports(3)  # 7.5 min later S has been closed for 10 min
+        self.assertIn("「S」隧道断了 10 分钟", self.sent[-1])
+        self.closed.clear()
+        self.round()
+        self.assertIn("「S」隧道恢复了", self.sent[-1])
+
+    def test_short_tunnel_restart_is_silent(self):
+        self.closed.add("1087")
+        self.assertEqual(self.ports(2), ["1086", "1088"])  # S covers B's slot
+        self.closed.clear()
+        self.assertEqual(self.ports(2), ["1086", "1087"])
+        self.assertEqual(self.sent, [])
 
     def test_boil_error_is_not_blamed_on_the_exit(self):
         with patch.object(self.item.session, "get", return_value=response(500, "oops")):
