@@ -198,7 +198,10 @@ DEFAULTS: Dict[str, Any] = {
     # 立即購買, the configure page's 繼續, 結帳, 完成訂購). The browser has
     # its own profile and port, starts when a sale may be near (or at the
     # first order step) and stops when nothing is near any more. Prices,
-    # rules and the invoice checks stay the same.
+    # rules and the invoice checks stay the same. "camoufox" (user,
+    # 2026-12-15: account C and every account added later): the same browser
+    # steps in Camoufox (Firefox), whose clearances are passed in Camoufox
+    # too, with one fixed identity per account (see watcher.fox).
     "order_mode": "http",
     "buy_browser_profile": "",   # default: <browser_profile>_buy
     "buy_browser_port": 0,       # default: browser_port + 1
@@ -206,6 +209,12 @@ DEFAULTS: Dict[str, Any] = {
     # challenge there (the browser passes it by itself).
     "browser_step_timeout_seconds": 30,
     "browser_challenge_seconds": 30,
+    # order_mode camoufox: the account's saved launch options (default
+    # <browser_profile>.fox.json), drawn once as this OS / language / zone.
+    "fox_identity_file": "",
+    "fox_os": "windows",
+    "fox_locale": "zh-TW",
+    "fox_timezone": "Asia/Taipei",
     "clearance_file": "data/boil_clearance.json",
     "clearance_timeout_seconds": 60,
     # While links are armed a try that has not passed by then is given up
@@ -983,9 +992,10 @@ class BoilAutoBuyer:
         # goes out through, and the thread it belongs to (Playwright's sync
         # API is per thread).
         mode = str(getattr(args, "order_mode", None) or cfg["order_mode"])
-        if mode not in ("http", "browser"):
-            raise SystemExit("order_mode must be http or browser, not %r" % mode)
-        self.browser_mode = mode == "browser"
+        if mode not in ("http", "browser", "camoufox"):
+            raise SystemExit("order_mode must be http, browser or camoufox, not %r" % mode)
+        self.browser_mode = mode in ("browser", "camoufox")
+        self.fox = mode == "camoufox"  # every browser of this account is Camoufox
         self.buy_chrome: Any = None
         self.buy_chrome_exit: Optional[Exit] = None
         self.buy_thread: Optional[threading.Thread] = None
@@ -1028,6 +1038,24 @@ class BoilAutoBuyer:
             session.cookies.set("cf_clearance", str(exit_.cookie["value"]),
                                 domain=str(exit_.cookie.get("domain") or ".cloud.boil.network"),
                                 path=str(exit_.cookie.get("path") or "/"))
+
+    def new_browser(self, profile: str, port: int, exit_: Exit) -> Any:
+        """A browser (not started) going out through ``exit_``: Chromium with
+        a PAC (only BOIL and Cloudflare's challenge host go through the
+        tunnel), or Camoufox through the tunnel; straight from this host while
+        the main tunnel is down (direct_until)."""
+        proxy = exit_.proxy if exit_.proxy and not (exit_.main and time.monotonic() < self.direct_until) else ""
+        if self.fox:
+            from .fox import FoxSession
+
+            return FoxSession(profile, str(self.cfg["fox_identity_file"] or "%s.fox.json" % self.cfg["browser_profile"]),
+                              proxy, str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]), str(self.cfg["fox_timezone"]))
+        from .fac_autobuy import ChromeSession, chrome_executable
+
+        args = []
+        if proxy:
+            args.append("--proxy-pac-url=" + pac_script([urlparse(self.base_url).hostname, "challenges.cloudflare.com"], proxy))
+        return ChromeSession(chrome_executable(), profile, port, args)
 
     def use_exit(self, exit_: Exit) -> None:
         """The logged-in line goes out through ``exit_`` (same login: BOIL's
@@ -1400,20 +1428,19 @@ class BoilAutoBuyer:
         keep = keep and exit_.cookie is not None
         now = time.monotonic()
         if not os.environ.get("DISPLAY"):
-            LOG.error("Cloudflare challenge on cart.php, but no DISPLAY for Chromium (run under xvfb-run)")
+            LOG.error("Cloudflare challenge on cart.php, but no DISPLAY for the browser (run under xvfb-run)")
             return False
-        from .fac_autobuy import ChromeSession, chrome_executable
-
-        args = []
-        if exit_.proxy and not (exit_.main and now < self.direct_until):
-            args.append("--proxy-pac-url=" + pac_script(
-                [urlparse(self.base_url).hostname, "challenges.cloudflare.com"], exit_.proxy))
         old_age = exit_.age_minutes()
         timeout = float(self.cfg["urgent_clearance_timeout_seconds" if self.armed else "clearance_timeout_seconds"])
         cookie = None
         block_title = ""
         with self.chrome_lock:
-            chrome = ChromeSession(chrome_executable(), str(self.cfg["browser_profile"]), int(self.cfg["browser_port"]), args)
+            chrome = self.new_browser(str(self.cfg["browser_profile"]), int(self.cfg["browser_port"]), exit_)
+            clicker = None
+            if self.fox:
+                from .fox import TurnstileClicker
+
+                clicker = TurnstileClicker()
             try:
                 chrome.start()
                 # The profile keeps the last cf_clearance: while it is still good
@@ -1444,6 +1471,8 @@ class BoilAutoBuyer:
                     if re.search(r"attention required|access denied|blocked", title, re.I):
                         block_title = title  # a block page, not a challenge
                         break
+                    if clicker is not None:
+                        clicker.maybe(chrome.page)
                 # The user agent the page really sends (Chrome reduces it to
                 # Chrome/N.0.0.0; the clearance is tied to that exact string).
                 ua = ""
@@ -1453,15 +1482,19 @@ class BoilAutoBuyer:
                         break
                     except Exception:  # still navigating
                         time.sleep(1)
-                if cookie is not None and not ua:
+                if cookie is not None and not ua and self.fox:
+                    from .fox import load_identity, user_agent
+
+                    ua = user_agent(load_identity(chrome.identity_file, chrome.os_name, chrome.locale, chrome.timezone))
+                elif cookie is not None and not ua:
                     full = str(chrome.browser.new_browser_cdp_session().send("Browser.getVersion")["userAgent"])
                     ua = re.sub(r"Chrome/(\d+)[\d.]*", r"Chrome/\1.0.0.0", full)
             except Exception:
-                LOG.exception("Chromium could not pass the Cloudflare challenge (exit %s)", exit_.name)
+                LOG.exception("the browser could not pass the Cloudflare challenge (exit %s)", exit_.name)
             finally:
                 chrome.stop()
         if block_title:
-            LOG.warning("exit %s: block page in Chromium (%s)", exit_.name, block_title)
+            LOG.warning("exit %s: block page in the browser (%s)", exit_.name, block_title)
             self.exit_blocked(exit_, "浏览器打开购物车页被拦：%s" % block_title)
             return False
         if cookie is None:
@@ -1665,16 +1698,10 @@ class BoilAutoBuyer:
         if self.buy_chrome is not None and (not self.buy_chrome.running or self.buy_chrome_exit is not self.exit):
             self.stop_buy_browser()
         if self.buy_chrome is None:
-            from .fac_autobuy import ChromeSession, chrome_executable
-
             exit_ = self.exit
-            args = []
-            if exit_.proxy and not (exit_.main and time.monotonic() < self.direct_until):
-                args.append("--proxy-pac-url=" + pac_script(
-                    [urlparse(self.base_url).hostname, "challenges.cloudflare.com"], exit_.proxy))
             profile = str(self.cfg["buy_browser_profile"] or "%s_buy" % self.cfg["browser_profile"])
             port = int(self.cfg["buy_browser_port"] or int(self.cfg["browser_port"]) + 1)
-            chrome = ChromeSession(chrome_executable(), profile, port, args)
+            chrome = self.new_browser(profile, port, exit_)
             chrome.start()
             chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
             self.buy_chrome, self.buy_chrome_exit = chrome, exit_
@@ -1741,6 +1768,7 @@ class BoilAutoBuyer:
         page = self.buy_chrome.page
         deadline = time.monotonic() + float(self.cfg["browser_challenge_seconds"])
         challenged = False
+        clicker = None
         while True:
             try:
                 page.wait_for_load_state("domcontentloaded")
@@ -1758,6 +1786,12 @@ class BoilAutoBuyer:
             if not challenged and text:
                 challenged = True
                 LOG.warning("buy browser: Cloudflare challenge on %s (exit %s), waiting", page.url, self.exit.name)
+                if self.fox:
+                    from .fox import TurnstileClicker
+
+                    clicker = TurnstileClicker()
+            if clicker is not None:
+                clicker.maybe(page)
             if time.monotonic() > deadline:
                 self.exit.stale = True
                 self.stop_buy_browser()
@@ -2983,7 +3017,7 @@ class BoilAutoBuyer:
                                                        " (challenge)" if cf_challenge(shop) else ""))
                 time.sleep(gap)
                 ok = self.refresh_clearance(exit_)
-                print("%s: Chromium %s" % (exit_.name, "passed" if ok else "did NOT pass"))
+                print("%s: browser %s" % (exit_.name, "passed" if ok else "did NOT pass"))
                 time.sleep(gap)
                 self._dress(session, exit_)
                 cart = session.get(urljoin(self.base_url, "cart.php?a=view"), timeout=self.timeout)
@@ -3042,7 +3076,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run-url", help="run the order flow on this PUBLIC product up to the checkout page, then empty the cart")
     parser.add_argument("--tos-probe-url", help="like --dry-run-url, then submit checkout WITHOUT the TOS box (WHMCS refuses; no order)")
     parser.add_argument("--cycle", help="with --dry-run-url / --tos-probe-url: billing cycle to test (public test items may lack annually)")
-    parser.add_argument("--order-mode", choices=["http", "browser"],
+    parser.add_argument("--order-mode", choices=["http", "browser", "camoufox"],
                         help="with --dry-run-url / --tos-probe-url: place the order this way (default: the config's)")
     parser.add_argument("--referer", help="with --dry-run-url / --tos-probe-url: the group page the card is on (opened first)")
     parser.add_argument("--exit", help="with --dry-run-url / --tos-probe-url: start the buy line on this exit (main or a backup's name)")

@@ -42,3 +42,4 @@ recon/
 *.swp
 *.swo
 *~
+.venv-fox/

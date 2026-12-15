@@ -607,6 +607,81 @@ class BuyerTest(unittest.TestCase):
             with patch.object(ba, "STATUS_DIR", str(status)), self.assertRaises(SystemExit):
                 ba.BoilAutoBuyer(config, args)
 
+    def test_camoufox_account_uses_camoufox_with_its_saved_identity(self):
+        from watcher import fox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(no_notify=True, dry_run_url=None, check_login=False, tos_probe_url=None,
+                                      account="c")
+            box = {"key": "luckybox", "label": "盲盒", "include": ["盲盒"], "name_exclude": [],
+                   "ipv4_rule": False, "by_total": True, "need_balance": True}
+            config = {"boil_autobuy": {
+                "label": "A号", "marker_file": str(Path(tmp) / "done.json"),
+                "cookie_file": str(Path(tmp) / "cookies.json"), "clearance_file": str(Path(tmp) / "cl.json"),
+                "proxy": "socks5://127.0.0.1:1089", "exit_name": "hk99u",
+                "backup_exits": [{"name": "158", "proxy": "socks5://127.0.0.1:1090"}],
+                "accounts": {"c": {
+                    "label": "C号", "targets": [box], "order_mode": "camoufox",
+                    "account_file": str(Path(tmp) / "c.env"), "marker_file": str(Path(tmp) / "c_done.json"),
+                    "cookie_file": str(Path(tmp) / "c_cookies.json"), "clearance_file": str(Path(tmp) / "c_cl.json"),
+                    "trigger_dir": str(Path(tmp) / "c_triggers"), "promo_file": str(Path(tmp) / "c_promo.json"),
+                    "browser_profile": str(Path(tmp) / "c_profile"),
+                    "proxy": "socks5://127.0.0.1:1091", "exit_name": "pqstw", "dormant": True,
+                    "backup_exits": []}}}}
+            with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), \
+                    patch.object(ba, "telegram_credentials", return_value={"token": None, "chat_id": None}):
+                buyer = ba.BoilAutoBuyer(config, args)
+            self.assertTrue(buyer.browser_mode and buyer.fox)
+            self.assertEqual([e.name for e in buyer.exits], ["pqstw"])  # not A's 158
+            session = buyer.new_browser(str(Path(tmp) / "c_profile_buy"), 0, buyer.main_exit)
+            self.assertIsInstance(session, fox.FoxSession)
+            self.assertEqual(session.proxy, "socks5://127.0.0.1:1091")
+            self.assertEqual(session.identity_file, Path(str(Path(tmp) / "c_profile") + ".fox.json"))
+            self.assertEqual((session.os_name, session.locale, session.timezone), ("windows", "zh-TW", "Asia/Taipei"))
+            buyer.direct_until = time.monotonic() + 60  # main tunnel down: straight from this host
+            self.assertEqual(buyer.new_browser("p", 0, buyer.main_exit).proxy, "")
+            # Box only: nothing is kept back for SeedNet.
+            self.assertEqual(buyer.reserve_for(box, 111.0, 115.0, BASE + "store/festive-offer/x", None), 0.0)
+            args.order_mode = "firefox"
+            with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), self.assertRaises(SystemExit):
+                ba.BoilAutoBuyer(config, args)
+
+    def test_camoufox_identity_is_drawn_once_and_reused(self):
+        from watcher import fox
+
+        drawn = {"executable_path": "/x/camoufox-bin", "headless": False, "env": {
+            "CAMOU_CONFIG_2": 'Firefox/158.0"}', "FONTCONFIG_FILE": "/x/fonts.conf",
+            "CAMOU_CONFIG_1": '{"timezone":"Asia/Taipei","navigator.userAgent":"Mozilla/5.0 (Windows NT 10.0; rv:158.0) Gecko/20100101 '}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.fox.json"
+            with patch.object(fox, "new_identity", return_value=drawn) as new:
+                self.assertEqual(fox.load_identity(path, "windows", "zh-TW", "Asia/Taipei"), drawn)
+                self.assertEqual(fox.load_identity(path, "windows", "zh-TW", "Asia/Taipei"), drawn)
+            new.assert_called_once_with("windows", "zh-TW", "Asia/Taipei")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            # A file with the whole environment in it (first version): cleaned, same fingerprint.
+            leaky = dict(drawn, env=dict(drawn["env"], DISPLAY=":99", XAUTHORITY="/tmp/x", TELEGRAM_BOT_TOKEN="t"))
+            path.write_text(json.dumps(leaky), "utf-8")
+            self.assertEqual(fox.load_identity(path, "windows", "zh-TW", "Asia/Taipei"), drawn)
+            self.assertNotIn("TELEGRAM_BOT_TOKEN", path.read_text("utf-8"))
+            self.assertEqual(fox._own_env(leaky), drawn)
+        self.assertEqual(fox.user_agent(drawn), "Mozilla/5.0 (Windows NT 10.0; rv:158.0) Gecko/20100101 Firefox/158.0")
+
+    def test_turnstile_box_is_clicked_a_few_times_only(self):
+        from watcher import fox
+
+        frame = mock.Mock(url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x")
+        frame.frame_element.return_value.bounding_box.return_value = {"x": 10, "y": 20, "width": 300, "height": 65}
+        page = mock.Mock(frames=[mock.Mock(url=BASE + "cart.php"), frame])
+        clicker = fox.TurnstileClicker(first=0, every=0, limit=2)
+        for _ in range(4):
+            clicker.maybe(page)
+        self.assertEqual(page.mouse.click.call_count, 2)
+        page.mouse.click.assert_called_with(40, 52.5)
+        waiting = fox.TurnstileClicker(first=60)
+        waiting.maybe(page)  # too early: the page may pass by itself
+        self.assertEqual(page.mouse.click.call_count, 2)
+
     def test_triggers_fan_out_to_every_buyer(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = str(Path(tmp) / "a"), str(Path(tmp) / "b")

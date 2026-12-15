@@ -1,0 +1,29 @@
+[Unit]
+Description=BOILCLOUD auto-buyer, lottery account C (blind box only, Camoufox; woken by fac-tg-watch and the boilcloud_sale provider)
+After=network-online.target boil-exit-pqstw.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/projects/vps-stock-watch/vps-stock-watch
+EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
+Environment=PLAYWRIGHT_BROWSERS_PATH=/root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers
+# Camoufox (order_mode camoufox, watcher.fox): its own venv (.venv-fox,
+# camoufox 0.5.9 + Playwright 1.62; .venv stays on 1.60 for the Chromium
+# buyers) and the browser build under $XDG_CACHE_HOME/camoufox.
+Environment=XDG_CACHE_HOME=/root/hen-stealth/home/.cache
+# Asleep until a sale signal; then Camoufox on a virtual display passes
+# Cloudflare (cf_clearance for the HTTP login checks) and clicks the order through.
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1920x1080x24" /root/projects/vps-stock-watch/vps-stock-watch/.venv-fox/bin/python -m watcher.boil_autobuy --account c --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
+Restart=on-failure
+RestartSec=1min
+# Camoufox ~700 MB each (2026-12-15 login test: 706 MB peak); the clearance
+# browser and the buy browser can run at once near a sale.
+MemoryMax=2000M
+KillMode=mixed
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

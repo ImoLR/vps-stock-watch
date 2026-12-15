@@ -77,8 +77,8 @@ fac_tg_watch:
       link_hosts: [cloud.boil.network]
       # Boil, the shop account and the two support accounts the channel names.
       staff_usernames: [zby88zby, BoilCloud, McDonalds_Boil, mafumafu_i]
-      # One queue per BOIL account (2026-12-11): A, B.
-      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers]
+      # One queue per BOIL account (2026-12-11): A, B; C since 2026-12-15.
+      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers]
       # 2026-11-24 (user): promo codes from the channel or staff are used by
       # boil-autobuy; such a post wakes it even without a shop link.
       promo_words: [優惠碼, 优惠码, 折扣碼, 折扣码, 優惠代碼, 优惠代码, 促銷代碼, 促销代码, 促銷碼, 促销码, promo code, coupon]
@@ -289,6 +289,28 @@ boil_autobuy:
       # No backup (user, 2026-12-15: B uses the 61 IP only; TW-4876 :1093 is
       # gone from the sub). Must stay [] or B would inherit A's 158.
       backup_exits: []
+    # Lottery account C (user, 2026-12-15; a coworker's own account, login in
+    # data/boil_c_account.env, never in git): $115 balance, buys only the blind
+    # box. boil-autobuy-c.service (--account c). Every browser of it is
+    # Camoufox, one fixed identity (data/boil_c_profile.fox.json); later
+    # accounts the same (user). Exit: the PQS TW box's IP, its alone, no backup.
+    c:
+      label: C号
+      targets:
+        - {key: luckybox, label: 盲盒, include: [盲盒, lucky box, luckybox, 福袋], name_exclude: [], ipv4_rule: false, by_total: true, need_balance: true}
+      account_file: data/boil_c_account.env
+      cookie_file: data/boil_c_cookies.json
+      marker_file: data/boil_c_autobuy_done.json
+      promo_file: data/autobuy/boil_c_promo.json
+      trigger_dir: data/autobuy/boil_c_triggers
+      browser_profile: data/boil_c_profile
+      browser_port: 9298
+      clearance_file: data/boil_c_clearance.json
+      order_mode: camoufox
+      proxy: socks5://127.0.0.1:1091
+      exit_name: pqstw
+      dormant: true
+      backup_exits: []
 
 suspicious_keywords:
   - test
@@ -424,7 +446,7 @@ providers:
     enabled: true
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
-    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers]  # accounts A, B
+    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers]  # accounts A, B, C
     # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
     # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
     # A failed exit (timeout: retried after 10 min; 403 or challenge: 60 min)
