@@ -215,6 +215,10 @@ DEFAULTS: Dict[str, Any] = {
     "fox_os": "windows",
     "fox_locale": "zh-TW",
     "fox_timezone": "Asia/Taipei",
+    # Camoufox moves the mouse like a person before each click; its longest
+    # move (default 1.5 s) is capped here: about 0.8 s less per click (user,
+    # 2026-12-15: as fast as it reasonably goes). 0 keeps Camoufox's default.
+    "fox_humanize_seconds": 0.7,
     "clearance_file": "data/boil_clearance.json",
     "clearance_timeout_seconds": 60,
     # While links are armed a try that has not passed by then is given up
@@ -407,6 +411,17 @@ def cf_challenge(response: Any) -> bool:
     if str(headers.get("cf-mitigated") or "").lower() == "challenge":
         return True
     return "<title>just a moment" in (getattr(response, "text", "") or "")[:3000].lower()
+
+
+def browser_challenge(title: str, url: str, text: str) -> bool:
+    """A browser is on Cloudflare's challenge page, or on its way off it:
+    the title in any language ("Just a moment...", 請稍候… in a zh-TW
+    Camoufox), the challenge token in the URL, or the challenge's own script
+    variable. (Not "challenges.cloudflare.com" or "cf-chl-": BOIL's own pages
+    carry a Turnstile widget with those.)"""
+    lowered = title.lower()
+    return ("just a moment" in lowered or "請稍候" in title or "请稍候" in title or "__cf_chl_" in url
+            or "_cf_chl_opt" in text or "<title>just a moment" in text[:3000].lower())
 
 
 def pac_script(hosts: Iterable[str], proxy: str) -> str:
@@ -1049,7 +1064,8 @@ class BoilAutoBuyer:
             from .fox import FoxSession
 
             return FoxSession(profile, str(self.cfg["fox_identity_file"] or "%s.fox.json" % self.cfg["browser_profile"]),
-                              proxy, str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]), str(self.cfg["fox_timezone"]))
+                              proxy, str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]), str(self.cfg["fox_timezone"]),
+                              float(self.cfg["fox_humanize_seconds"] or 0))
         from .fac_autobuy import ChromeSession, chrome_executable
 
         args = []
@@ -1781,8 +1797,18 @@ class BoilAutoBuyer:
                 if self.exit_blocked(self.exit, why):
                     raise ChallengeError(why)  # nothing ordered: next try through another exit
                 raise BlockedError(why)
-            if text and "just a moment" not in title.lower() and "<title>just a moment" not in text[:3000].lower():
-                break
+            if text and not browser_challenge(title, page.url, text):
+                if not challenged:
+                    break
+                # Just off the challenge: the shop's page may still be loading
+                # (2026-12-15, Camoufox: read too early -> "no configure form").
+                try:
+                    page.wait_for_load_state("load")
+                    title, text = page.title(), page.content()
+                except Exception:
+                    title, text = "", ""
+                if text and not browser_challenge(title, page.url, text):
+                    break
             if not challenged and text:
                 challenged = True
                 LOG.warning("buy browser: Cloudflare challenge on %s (exit %s), waiting", page.url, self.exit.name)
@@ -1854,11 +1880,13 @@ class BoilAutoBuyer:
         form = "#frmConfigureProduct"
         cycle = page.query_selector('%s select[name="billingcycle"]' % form)
         if cycle is not None and cycle.input_value() != data.get("billingcycle"):
+            started = time.monotonic()
             cycle.select_option(str(data["billingcycle"]))
             try:
                 page.wait_for_load_state("networkidle", timeout=5000)
             except Exception:
                 pass
+            LOG.debug("billing cycle %s chosen, page settled in %.1fs", data["billingcycle"], time.monotonic() - started)
         for key, value in data.items():
             if key == "billingcycle":
                 continue

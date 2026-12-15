@@ -638,6 +638,7 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(session.proxy, "socks5://127.0.0.1:1091")
             self.assertEqual(session.identity_file, Path(str(Path(tmp) / "c_profile") + ".fox.json"))
             self.assertEqual((session.os_name, session.locale, session.timezone), ("windows", "zh-TW", "Asia/Taipei"))
+            self.assertEqual(session.humanize_seconds, 0.7)
             buyer.direct_until = time.monotonic() + 60  # main tunnel down: straight from this host
             self.assertEqual(buyer.new_browser("p", 0, buyer.main_exit).proxy, "")
             # Box only: nothing is kept back for SeedNet.
@@ -666,6 +667,21 @@ class BuyerTest(unittest.TestCase):
             self.assertNotIn("TELEGRAM_BOT_TOKEN", path.read_text("utf-8"))
             self.assertEqual(fox._own_env(leaky), drawn)
         self.assertEqual(fox.user_agent(drawn), "Mozilla/5.0 (Windows NT 10.0; rv:158.0) Gecko/20100101 Firefox/158.0")
+        faster = fox.with_config(drawn, **{"humanize": True, "humanize:maxTime": 0.7})
+        self.assertEqual(fox._config(faster), dict(fox._config(drawn), humanize=True, **{"humanize:maxTime": 0.7}))
+        self.assertEqual(fox.user_agent(faster), fox.user_agent(drawn))  # same identity
+        self.assertEqual(faster["env"]["FONTCONFIG_FILE"], "/x/fonts.conf")
+        self.assertEqual(sorted(k for k in faster["env"] if k.startswith("CAMOU_CONFIG_")), ["CAMOU_CONFIG_1"])
+
+    def test_challenge_page_is_seen_in_any_language(self):
+        self.assertTrue(ba.browser_challenge("請稍候…", BASE + "cart.php?a=view", "<html>"))
+        self.assertTrue(ba.browser_challenge("Just a moment...", BASE + "cart.php", ""))
+        self.assertTrue(ba.browser_challenge("", BASE + "cart.php?a=view&__cf_chl_rt_tk=abc", "<html>"))
+        self.assertTrue(ba.browser_challenge("x", BASE + "cart.php", "<script>window._cf_chl_opt={}</script>"))
+        # BOIL's own checkout page with a Turnstile widget is not a challenge.
+        page = '<title>購物車 - BOILCLOUD</title><div id="cf-chl-widget-x"></div>' \
+               '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>'
+        self.assertFalse(ba.browser_challenge("購物車 - BOILCLOUD", BASE + "cart.php?a=checkout", page))
 
     def test_turnstile_box_is_clicked_a_few_times_only(self):
         from watcher import fox

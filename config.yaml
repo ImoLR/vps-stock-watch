@@ -307,6 +307,11 @@ boil_autobuy:
       browser_port: 9298
       clearance_file: data/boil_c_clearance.json
       order_mode: camoufox
+      # Camoufox moves the mouse like a person before each click (up to
+      # 1.5 s), which already spaces the steps (user, 2026-12-15): shorter
+      # gaps than B's 1-2 s / 2-3 s on top of it.
+      order_spacing_seconds: [0.3, 0.8]
+      configure_spacing_seconds: [1.0, 2.0]
       proxy: socks5://127.0.0.1:1091
       exit_name: pqstw
       dormant: true

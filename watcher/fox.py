@@ -85,26 +85,45 @@ def load_identity(path: Path, os_name: str, locale: str, timezone: str) -> Dict[
     return identity
 
 
-def user_agent(identity: Dict[str, Any]) -> str:
-    """The user agent the identity sends (its config is split over CAMOU_CONFIG_n)."""
+def _config(identity: Dict[str, Any]) -> Dict[str, Any]:
+    """The identity's Camoufox config (split over CAMOU_CONFIG_1, _2 ...)."""
     env = identity.get("env") or {}
     raw = "".join(str(env[key]) for key in sorted(
         (k for k in env if k.startswith("CAMOU_CONFIG_")), key=lambda k: int(k.rsplit("_", 1)[1])))
     try:
-        return str(json.loads(raw).get("navigator.userAgent") or "")
-    except ValueError:
-        return ""
+        return dict(json.loads(raw))
+    except (ValueError, TypeError):
+        return {}
+
+
+def with_config(identity: Dict[str, Any], **values: Any) -> Dict[str, Any]:
+    """A copy of ``identity`` with these config keys set (same fingerprint)."""
+    config = _config(identity)
+    config.update(values)
+    raw = json.dumps(config, separators=(",", ":"))
+    env = {k: v for k, v in (identity.get("env") or {}).items() if not k.startswith("CAMOU_CONFIG_")}
+    for i in range(0, len(raw), 32767):  # Camoufox's own chunk size on Linux
+        env["CAMOU_CONFIG_%d" % (i // 32767 + 1)] = raw[i:i + 32767]
+    return dict(identity, env=env)
+
+
+def user_agent(identity: Dict[str, Any]) -> str:
+    """The user agent the identity sends."""
+    return str(_config(identity).get("navigator.userAgent") or "")
 
 
 class FoxSession:
     """A Camoufox with a persistent profile on the current DISPLAY."""
 
     def __init__(self, profile_dir: str, identity_file: str, proxy: str = "",
-                 os_name: str = "windows", locale: str = "zh-TW", timezone: str = "Asia/Taipei"):
+                 os_name: str = "windows", locale: str = "zh-TW", timezone: str = "Asia/Taipei",
+                 humanize_seconds: float = 0.0):
         self.profile_dir = Path(profile_dir)
         self.identity_file = Path(identity_file)
         self.proxy = proxy
         self.os_name, self.locale, self.timezone = os_name, locale, timezone
+        # Longest human-like mouse movement before a click (Camoufox's default 1.5 s).
+        self.humanize_seconds = humanize_seconds
         self._playwright: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -126,6 +145,8 @@ class FoxSession:
 
         self.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         options = dict(load_identity(self.identity_file, self.os_name, self.locale, self.timezone))
+        if self.humanize_seconds > 0:
+            options = with_config(options, **{"humanize": True, "humanize:maxTime": float(self.humanize_seconds)})
         options["env"] = {**os.environ, **options["env"]}  # this process's display, X auth ...
         options["user_data_dir"] = str(self.profile_dir.resolve())
         if self.proxy:
