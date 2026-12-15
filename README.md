@@ -1082,6 +1082,12 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
     B 号 Chromium 约 10.5 秒。通行证过期时每页先过一次验证（Camoufox 1 秒内自动过，偶尔要点一下框）。
   - 浏览器认验证页（两种浏览器都用）：标题 Just a moment / 請稍候 / 请稍候、URL 带 `__cf_chl_`、或页面有 `_cf_chl_opt`；
     刚过验证时再等页面 load 完才读（12-15 Camoufox 读太早 → 「没有商品配置表单」，购物车还留了测试商品，已修）。
+- **抽奖号 D 号（2026-12-15 起，用户）**：另一位同事自己的账号（他自己充值），和 C 号一样只买盲盒、Camoufox（自己的固定身份
+  `data/boil_d_profile.fox.json`）、休眠，`wake_slot` 3。出口是 TCS SeedNet 那台（`boil-egress` → :1082，BOIL 看到 IPv4，
+  12-15 是 123.204.5.219），只给 D 用，没有备用。`boil-autobuy-d.service` = `--account d`，登录在 `data/boil_d_account.env`（不进 git）。
+- **触发要发给每个账号（用户 2026-12-15 提醒）**：加账号时要把它的 `trigger_dir` 同时加进 TG 中继（`fac_tg_watch` 的 BOIL relay）
+  和 `boilcloud_sale` 的 `autobuy_trigger_dir` 列表，然后重启 fac-tg-watch 和 vps-stock-watch；
+  测试 `test_every_account_gets_every_trigger_in_the_real_config` 会检查真实 config.yaml，漏了就失败。
 - **错开唤醒（2026-12-15 起，用户）**：只有提醒窗口（还没有开抢链接）时，休眠账号按 `wake_slot` 依次醒：B 在窗口开后 10–20 秒，
   C 再晚 10–20 秒（第 N 位等 N 段随机 10–20 秒，`wake_gap_seconds`），后面的账号依次往后排。预警到开卖一般只有 3–4 分钟，
   所以每个只错开十几秒。已经有开抢链接（TG 链接、活动页目标卡）时不等，全部马上醒。A 号不休眠，不受影响。

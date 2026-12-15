@@ -725,6 +725,34 @@ class BuyerTest(unittest.TestCase):
         waiting.maybe(page)  # too early: the page may pass by itself
         self.assertEqual(page.mouse.click.call_count, 2)
 
+    def test_every_account_gets_every_trigger_in_the_real_config(self):
+        """A TG link or a sale card must wake every BOIL account (user,
+        2026-12-15): each account's queue is in the relay's and the monitor's list."""
+        import yaml
+
+        config = yaml.safe_load((Path(__file__).resolve().parent.parent / "config.yaml").read_text("utf-8"))
+        section = config["boil_autobuy"]
+        queues = {section.get("trigger_dir") or ba.DEFAULTS["trigger_dir"]}
+        queues |= {account["trigger_dir"] for account in (section.get("accounts") or {}).values()}
+        self.assertEqual(len(queues), 1 + len(section.get("accounts") or {}))  # no two share a queue
+        lists = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                value = node.get("autobuy_trigger_dir")
+                if isinstance(value, list) and any("boil" in str(v) for v in value):
+                    lists.append(set(value))
+                for child in node.values():
+                    walk(child)
+            elif isinstance(node, list):
+                for child in node:
+                    walk(child)
+
+        walk(config)
+        self.assertEqual(len(lists), 2)  # the TG relay and boilcloud_sale
+        for found in lists:
+            self.assertEqual(found, queues)
+
     def test_triggers_fan_out_to_every_buyer(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = str(Path(tmp) / "a"), str(Path(tmp) / "b")

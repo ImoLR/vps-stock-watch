@@ -77,8 +77,10 @@ fac_tg_watch:
       link_hosts: [cloud.boil.network]
       # Boil, the shop account and the two support accounts the channel names.
       staff_usernames: [zby88zby, BoilCloud, McDonalds_Boil, mafumafu_i]
-      # One queue per BOIL account (2026-12-11): A, B; C since 2026-12-15.
-      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers]
+      # One queue per BOIL account (2026-12-11): A, B; C and D since 2026-12-15.
+      # Every account must be listed here AND under boilcloud_sale below, or a
+      # TG link reaches only some of them (user, 2026-12-15).
+      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers]
       # 2026-11-24 (user): promo codes from the channel or staff are used by
       # boil-autobuy; such a post wakes it even without a shop link.
       promo_words: [優惠碼, 优惠码, 折扣碼, 折扣码, 優惠代碼, 优惠代码, 促銷代碼, 促销代码, 促銷碼, 促销码, promo code, coupon]
@@ -318,6 +320,30 @@ boil_autobuy:
       dormant: true
       wake_slot: 2  # 10-20 s after B
       backup_exits: []
+    # Lottery account D (user, 2026-12-15; another coworker's own account,
+    # topped up by them; login in data/boil_d_account.env, never in git): box
+    # only, like C. Camoufox with its own identity (data/boil_d_profile.fox.json).
+    # Exit: the TCS SeedNet box (boil-egress :1082, IPv4), its alone, no backup.
+    d:
+      label: D号
+      targets:
+        - {key: luckybox, label: 盲盒, include: [盲盒, lucky box, luckybox, 福袋], name_exclude: [], ipv4_rule: false, by_total: true, need_balance: true}
+      account_file: data/boil_d_account.env
+      cookie_file: data/boil_d_cookies.json
+      marker_file: data/boil_d_autobuy_done.json
+      promo_file: data/autobuy/boil_d_promo.json
+      trigger_dir: data/autobuy/boil_d_triggers
+      browser_profile: data/boil_d_profile
+      browser_port: 9300
+      clearance_file: data/boil_d_clearance.json
+      order_mode: camoufox
+      order_spacing_seconds: [0.3, 0.8]
+      configure_spacing_seconds: [1.0, 2.0]
+      proxy: socks5://127.0.0.1:1082
+      exit_name: tcs
+      dormant: true
+      wake_slot: 3  # 10-20 s after C
+      backup_exits: []
 
 suspicious_keywords:
   - test
@@ -453,7 +479,7 @@ providers:
     enabled: true
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
-    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers]  # accounts A, B, C
+    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers]  # accounts A, B, C, D (also the TG relay above)
     # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
     # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
     # A failed exit (timeout: retried after 10 min; 403 or challenge: 60 min)
