@@ -673,6 +673,33 @@ class BuyerTest(unittest.TestCase):
         self.assertEqual(faster["env"]["FONTCONFIG_FILE"], "/x/fonts.conf")
         self.assertEqual(sorted(k for k in faster["env"] if k.startswith("CAMOU_CONFIG_")), ["CAMOU_CONFIG_1"])
 
+    def test_dormant_accounts_wake_one_after_another_on_an_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.buyer(tmp, FakeSite())
+            buyer.cfg.update(dormant=True, wake_slot=2, wake_gap_seconds=[10, 20])
+            signals = []
+            buyer.presale_signal = lambda: signals.append(time.monotonic())
+            delays = [buyer.wake_delay() for _ in range(50)]
+            self.assertTrue(all(20 <= d <= 40 for d in delays) and len(set(delays)) > 1)
+            clock = [1000.0]
+            with patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(buyer, "wake_delay", return_value=25.0):
+                self.assertFalse(buyer.sale_near(True))   # alert window: waits its turn
+                clock[0] += 24
+                self.assertFalse(buyer.sale_near(True))
+                self.assertEqual(signals, [])
+                clock[0] += 1
+                self.assertTrue(buyer.sale_near(True))    # its turn: renew, log in ...
+                self.assertTrue(buyer.sale_near(True))
+                self.assertEqual(len(signals), 1)
+                self.assertFalse(buyer.sale_near(False))  # window closed
+                self.assertFalse(buyer.sale_near(True))   # a new window: waits again
+                buyer.armed["x"] = {"public": True}
+                self.assertTrue(buyer.sale_near(True))    # a link armed meanwhile: at once
+                self.assertEqual(len(signals), 2)
+            buyer.cfg.update(dormant=False)
+            self.assertEqual(buyer.wake_delay(), 0.0)    # A is awake anyway
+
     def test_challenge_page_is_seen_in_any_language(self):
         self.assertTrue(ba.browser_challenge("請稍候…", BASE + "cart.php?a=view", "<html>"))
         self.assertTrue(ba.browser_challenge("Just a moment...", BASE + "cart.php", ""))

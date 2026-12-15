@@ -248,6 +248,13 @@ DEFAULTS: Dict[str, Any] = {
     # checks). A sale signal (alert window opened or a link armed) wakes it:
     # every exit is renewed and the login checked, as for an awake buyer.
     "dormant": False,
+    # Woken by an alert window only (no link armed yet), dormant accounts
+    # wake one after another, not all in the same second (user, 2026-12-15:
+    # a warning comes ~3-4 min before the sale): account in slot N waits N
+    # random gaps of wake_gap_seconds (B slot 1: 10-20 s, C slot 2: 20-40 s
+    # ...). An armed link wakes every account at once.
+    "wake_slot": 0,
+    "wake_gap_seconds": [10, 20],
     # The main exit's name in logs and Telegram (``proxy`` is its tunnel).
     "exit_name": "main",
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
@@ -998,6 +1005,7 @@ class BoilAutoBuyer:
         self.chrome_lock = threading.Lock()
         self.keeper: Optional[threading.Thread] = None
         self.near_sale = False
+        self.wake_at: Optional[float] = None  # a staggered wake-up still to come
         self.told_all_challenged = False
         # Set by add_to_cart: the last product page said 缺貨中.
         self.sold_out = False
@@ -1601,6 +1609,34 @@ class BoilAutoBuyer:
                     self.renew(exit_)
             except Exception:
                 LOG.exception("clearance keeper failed")
+
+    def wake_delay(self) -> float:
+        """How long this account waits before waking on an alert window."""
+        slot = int(self.cfg["wake_slot"] or 0)
+        if not self.cfg["dormant"] or slot <= 0:
+            return 0.0
+        return sum(pick_seconds(self.cfg["wake_gap_seconds"]) for _ in range(slot))
+
+    def sale_near(self, near: bool) -> bool:
+        """``near`` (a link armed or an alert window open) as this account acts
+        on it: the first moment sends the presale signal, after this account's
+        wake_delay when only an alert window is open (see wake_slot). False
+        while it still waits its turn: no renewal, login or browser yet."""
+        if not near:
+            self.wake_at = None
+        elif not self.near_sale:
+            now = time.monotonic()
+            if self.wake_at is None:
+                self.wake_at = now + (0.0 if self.armed else self.wake_delay())
+                if self.wake_at > now:
+                    LOG.info("a sale may be near: waking in %.0fs (slot %s)", self.wake_at - now, self.cfg["wake_slot"])
+            if self.armed or now >= self.wake_at:
+                self.wake_at = None
+                self.presale_signal()
+            else:
+                near = False
+        self.near_sale = near
+        return near
 
     def presale_signal(self) -> None:
         """A sale may be near (an alert window opened or a link was armed):
@@ -2981,10 +3017,7 @@ class BoilAutoBuyer:
                     else:
                         LOG.info("trigger from %s arms nothing: %s", trigger.get("source"), trigger.get("urls"))
                 # The keeper renews the clearances (backups too while this is set).
-                near = bool(self.armed) or alert_every(str(self.cfg["alert_file"])) is not None
-                if near and not self.near_sale:
-                    self.presale_signal()
-                self.near_sale = near
+                near = self.sale_near(bool(self.armed) or alert_every(str(self.cfg["alert_file"])) is not None)
                 if self.buy_chrome is not None and not near:
                     self.stop_buy_browser()
                 if near and self.wake_login and time.monotonic() >= max(self.wake_login_next, self.blocked_until):

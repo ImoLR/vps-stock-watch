@@ -286,6 +286,7 @@ boil_autobuy:
       # HK99U renews every 20-26 min. An alert window or an armed link wakes
       # it: renew, log in, buy as usual.
       dormant: true
+      wake_slot: 1  # on an alert window: wakes 10-20 s after it opens (user, 2026-12-15)
       # No backup (user, 2026-12-15: B uses the 61 IP only; TW-4876 :1093 is
       # gone from the sub). Must stay [] or B would inherit A's 158.
       backup_exits: []
@@ -315,6 +316,7 @@ boil_autobuy:
       proxy: socks5://127.0.0.1:1091
       exit_name: pqstw
       dormant: true
+      wake_slot: 2  # 10-20 s after B
       backup_exits: []
 
 suspicious_keywords:
