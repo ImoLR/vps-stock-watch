@@ -1120,12 +1120,12 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   在本机把 BOIL 和验证域名解析成 IPv6 地址（`targetStrategy: ForceIPv6`），交给同一条 SSH 隧道，出口机就用它的 IPv6 连过去。
   `backup_exits` 里写 `family: ipv6`（IP 检查按这个，不报「走了 IPv6」）和 `via`（骑在哪条隧道上：那条断了它也算断）。
   实测 12-17：HK99U IPv6 普通 Chromium 8.7 秒过验证。PQS、TCS 的钥匙只放行 `cloud.boil.network` 这个名字，直接给 IPv6 地址会被拒，
-  所以 C、D 还没有 IPv6 备用；tw61（B）那个节点没有 IPv6。
+  12-17 起 PQS 那把钥匙另外放行这两个域名当时的 IPv6 地址（authorized_keys 里写死，Cloudflare 换地址就只是这条 IPv6 备用不通），C 号多了 `pqstw-v6`（:1191）；TCS 没有 IPv6（用户），D 号不加；tw61（B）那个节点没有 IPv6。
 - **B 号出口自动跟订阅（2026-12-17 起，用户）**：12-17 发现 tw61 一连就断：订阅里 TW-4789 的入口地址变了
-  （45.78.30.28 → 156.224.29.157），节点本身没变。`tw-sub-refresh.timer` 每 3 小时跑 `watcher/tw_sub_refresh.py`：拉订阅
+  （45.78.30.28 → 156.224.29.157），节点本身没变。`tw-sub-refresh.timer` 每 6 小时（03:20、09:20、15:20、21:20；用户 12-17：3 小时太勤了）跑 `watcher/tw_sub_refresh.py`：拉订阅
   （链接在 `data/tw_sub/sub.url`，不进 git），节点的入口地址 / UUID / path 变了就改 `/etc/boil-exit-tw61/config.json`（先备份）、
   重启、测试；测试走 1.1.1.1，不碰 BOIL（B 号休眠）。节点没了或出口不是 61.61.100.10，就一个一个试订阅里的其他节点（隔 3 秒），
-  找到出口是 61.61.100.10 的就换过去。TG：09:20 那次发每日小结，改了东西或修不好时马上发（00:20–06:20 只记日志，修不好除外）。
+  找到出口是 61.61.100.10 的就换过去。TG：09:20 那次发每日小结，改了东西或修不好时马上发（03:20 那次只记日志，修不好除外）。
   每次结果记在 `data/tw_sub/history.jsonl`，用来看订阅一般什么时候变。
 - **抢购时停语音服务（2026-12-17 起，用户）**：newbox104 上的语音服务 `stt-gw`（约 2 GB）在抢购时停掉，给各账号的浏览器腾内存，
   抢完再开回来，两次都发 TG（🔇 / 🔊）。由 `boil-voice-guard.service`（`watcher/voice_guard.py`，config `voice_guard`）负责，

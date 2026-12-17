@@ -1,18 +1,106 @@
 {
-  "log": {"loglevel": "warning"},
-  "dns": {"servers": ["localhost"], "queryStrategy": "UseIPv6"},
+  "log": {
+    "loglevel": "warning"
+  },
+  "dns": {
+    "servers": [
+      "localhost"
+    ],
+    "queryStrategy": "UseIPv6"
+  },
   "inbounds": [
-    {"tag": "hk99u", "listen": "127.0.0.1", "port": 1189, "protocol": "socks", "settings": {"udp": false}},
-    {"tag": "158", "listen": "127.0.0.1", "port": 1190, "protocol": "socks", "settings": {"udp": false}}
+    {
+      "tag": "hk99u",
+      "listen": "127.0.0.1",
+      "port": 1189,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
+    },
+    {
+      "tag": "158",
+      "listen": "127.0.0.1",
+      "port": 1190,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
+    },
+    {
+      "tag": "pqstw",
+      "listen": "127.0.0.1",
+      "port": 1191,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
+    }
   ],
   "outbounds": [
-    {"tag": "hk99u-v6", "protocol": "socks", "targetStrategy": "ForceIPv6",
-     "settings": {"servers": [{"address": "127.0.0.1", "port": 1089}]}},
-    {"tag": "158-v6", "protocol": "socks", "targetStrategy": "ForceIPv6",
-     "settings": {"servers": [{"address": "127.0.0.1", "port": 1090}]}}
+    {
+      "tag": "hk99u-v6",
+      "protocol": "socks",
+      "targetStrategy": "ForceIPv6",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 1089
+          }
+        ]
+      }
+    },
+    {
+      "tag": "158-v6",
+      "protocol": "socks",
+      "targetStrategy": "ForceIPv6",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 1090
+          }
+        ]
+      }
+    },
+    {
+      "tag": "pqstw-v6",
+      "protocol": "socks",
+      "targetStrategy": "ForceIPv6",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 1091
+          }
+        ]
+      }
+    }
   ],
-  "routing": {"rules": [
-    {"type": "field", "inboundTag": ["hk99u"], "outboundTag": "hk99u-v6"},
-    {"type": "field", "inboundTag": ["158"], "outboundTag": "158-v6"}
-  ]}
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "hk99u"
+        ],
+        "outboundTag": "hk99u-v6"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "158"
+        ],
+        "outboundTag": "158-v6"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "pqstw"
+        ],
+        "outboundTag": "pqstw-v6"
+      }
+    ]
+  }
 }

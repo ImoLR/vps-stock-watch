@@ -325,7 +325,10 @@ boil_autobuy:
       exit_name: pqstw
       dormant: true
       wake_slot: 2  # 10-20 s after B
-      backup_exits: []
+      # PQS over IPv6 as the last resort (user, 2026-12-17; its tunnel key
+      # also allows BOIL's and the challenge host's IPv6 addresses since).
+      backup_exits:
+        - {name: pqstw-v6, proxy: "socks5://127.0.0.1:1191", family: ipv6, via: pqstw}
     # Lottery account D (user, 2026-12-15; another coworker's own account,
     # topped up by them; login in data/boil_d_account.env, never in git): box
     # only, like C. Camoufox with its own identity (data/boil_d_profile.fox.json).
@@ -364,7 +367,7 @@ voice_guard:
   order_grace_minutes: 3
 
 # Account B's exit (boil-exit-tw61: the TW campus VLESS subscription's node
-# on 61.61.100.10): the subscription is fetched every 3 hours, a changed
+# on 61.61.100.10): the subscription is fetched every 6 hours (user, 2026-12-17: 3 h was more than needed), a changed
 # entry address / UUID / path is put into the tunnel's config, and a node
 # gone or off that IP makes it look for another node on it (user,
 # 2026-12-17: the entry address changed and B's tunnel died unnoticed).
