@@ -209,6 +209,24 @@ DEFAULTS: Dict[str, Any] = {
     # challenge there (the browser passes it by itself).
     "browser_step_timeout_seconds": 30,
     "browser_challenge_seconds": 30,
+    # Cloudflare made stricter for a sale (user, 2026-12-17: shops always do
+    # it then) may stop at "Verify you are human" or keep spinning: every
+    # browser (plain Chromium too, gliding the mouse there as the FAC buyer
+    # does) clicks the box when the challenge has not passed by itself after
+    # a few seconds, and a challenge still up after these seconds gets one
+    # reload, as a person would do: in the buy browser only on a page it
+    # opened itself (never after a form post such as the checkout), and in a
+    # renewal (not the urgent 11 s ones: those start a new browser anyway).
+    # Clearances passed in 6-19 s from start (2026-12-10..17, one 39 s).
+    "browser_reload_seconds": 12,
+    "clearance_reload_seconds": 20,
+    # A stuck challenge page is kept here (HTML + screenshot, newest 40).
+    "debug_dir": "data/debug/boil",
+    # The family BOIL must see on every exit (user, 2026-12-11: IPv4). The
+    # browser notes the IP Cloudflare saw when it passes; plain HTTP then
+    # challenged on a fresh clearance compares its own (IPv4/IPv6 mixed up
+    # = the clearance can't fit) and Telegram says so.
+    "exit_family": "ipv4",
     # order_mode camoufox: the account's saved launch options (default
     # <browser_profile>.fox.json), drawn once as this OS / language / zone.
     "fox_identity_file": "",
@@ -367,6 +385,8 @@ class Exit:
         self.told_blocked = float("-inf")   # monotonic: last Telegram about that
         self.tunnel_lost: Optional[float] = None  # monotonic: its SOCKS port stopped answering
         self.told_tunnel = False                  # TG sent for that
+        self.ip = ""                      # the IP Cloudflare saw when the browser passed
+        self.told_family: set = set()     # IP mix-ups already sent to Telegram
         try:
             saved = json.loads(path.read_text("utf-8"))
             self.ua, self.cookie, self.at = str(saved["ua"]), dict(saved["cookie"]), float(saved.get("at") or 0)
@@ -382,6 +402,16 @@ class Exit:
         tmp.write_text(json.dumps({"ua": self.ua, "cookie": self.cookie, "at": self.at}), "utf-8")
         os.chmod(tmp, 0o600)
         tmp.replace(self.path)
+
+
+def trace_ip(text: str) -> str:
+    """The ``ip=`` line of Cloudflare's /cdn-cgi/trace."""
+    match = re.search(r"^ip=(\S+)", text or "", re.M)
+    return match.group(1) if match else ""
+
+
+def ip_kind(ip: str) -> str:
+    return "ipv6" if ":" in ip else "ipv4" if ip else ""
 
 
 def pick_seconds(value: Any) -> float:
@@ -1081,6 +1111,87 @@ class BoilAutoBuyer:
             args.append("--proxy-pac-url=" + pac_script([urlparse(self.base_url).hostname, "challenges.cloudflare.com"], proxy))
         return ChromeSession(chrome_executable(), profile, port, args)
 
+    def clicker(self) -> Any:
+        """Clicks Cloudflare's box when a challenge stops at it (see
+        browser_reload_seconds); plain Chromium glides the mouse there first."""
+        from .fox import TurnstileClicker
+
+        return TurnstileClicker(move=not self.fox)
+
+    def save_debug(self, label: str, page: Any) -> None:
+        """Keep a stuck challenge page (HTML + screenshot) for a look later."""
+        folder = Path(str(self.cfg["debug_dir"]))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = folder / ("%s-%s-%s" % (datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3], self.name, label))
+            try:
+                text = page.content()
+            except Exception:
+                text = ""
+            stem.with_suffix(".html").write_text(text, "utf-8")
+            page.screenshot(path=str(stem.with_suffix(".png")), timeout=5000)
+            LOG.info("stuck page saved: %s.png", stem)
+            for old in sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime)[:-60]:
+                old.unlink()
+        except Exception:
+            LOG.debug("cannot save the stuck page", exc_info=True)
+
+    def note_browser_ip(self, exit_: Exit, page: Any) -> None:
+        """The IP Cloudflare saw from the browser that just passed (one small
+        fetch on the same page); the wrong family is sent to Telegram."""
+        try:
+            text = page.evaluate("() => fetch('/cdn-cgi/trace', {cache: 'no-store', signal: AbortSignal.timeout(3000)})"
+                                 ".then(r => r.text())")
+        except Exception:
+            LOG.debug("cannot read the browser's IP", exc_info=True)
+            return
+        ip = trace_ip(str(text))
+        if not ip:
+            return
+        if ip != exit_.ip:
+            LOG.info("exit %s: Cloudflare sees the browser as %s", exit_.name, ip)
+        exit_.ip = ip
+        want, kind = str(self.cfg["exit_family"] or ""), ip_kind(ip)
+        if want and kind != want and kind not in exit_.told_family:
+            exit_.told_family.add(kind)
+            label = {"ipv4": "IPv4", "ipv6": "IPv6"}
+            self.notify("⚠️ <b>BOIL 出口 %s 走的是 %s</b>（BOIL 看到 %s），应该走 %s。\n"
+                        "多半是出口机的 sshd 优先用了 %s（/etc/gai.conf），请检查。"
+                        % (html.escape(exit_.name), label[kind], html.escape(ip), label.get(want, want), label[kind]))
+
+    def check_family(self, exit_: Exit) -> None:
+        """Plain HTTP challenged on a clearance the browser passed minutes ago:
+        in the background, the IP Cloudflare sees from HTTP is compared with
+        the browser's. Different (IPv4 vs IPv6, or a new dynamic IP) = the
+        clearance can't fit; Telegram says which."""
+        age = exit_.age_minutes()
+        if not exit_.ip or not exit_.proxy or age is None or age > 5:
+            return
+
+        def run() -> None:
+            try:
+                session = self._new_session()
+                self._dress(session, exit_)
+                ip = trace_ip(session.get(urljoin(self.base_url, "cdn-cgi/trace"), timeout=10).text)
+            except Exception:
+                LOG.debug("cannot read the HTTP IP of exit %s", exit_.name, exc_info=True)
+                return
+            if not ip or ip == exit_.ip:
+                LOG.info("exit %s: HTTP is seen as %s too: the IP is not why it was challenged", exit_.name, ip)
+                return
+            key = "%s>%s" % (exit_.ip, ip)
+            LOG.warning("exit %s: browser passed as %s, HTTP is seen as %s", exit_.name, exit_.ip, ip)
+            if key in exit_.told_family:
+                return
+            exit_.told_family.add(key)
+            mixed = ip_kind(ip) != ip_kind(exit_.ip)
+            self.notify("⚠️ <b>BOIL 出口 %s：浏览器和下单请求的 IP 不一样</b>\n浏览器过验证时：%s\n下单请求：%s\n%s"
+                        % (html.escape(exit_.name), html.escape(exit_.ip), html.escape(ip),
+                           "IPv4 和 IPv6 混用了，通行证对不上，会一直要验证。" if mixed
+                           else "出口的动态 IP 刚换了，下次续通行证就好。"))
+
+        threading.Thread(target=run, name="ip-check", daemon=True).start()
+
     def use_exit(self, exit_: Exit) -> None:
         """The logged-in line goes out through ``exit_`` (same login: BOIL's
         login is not tied to the IP; it survived AWS -> TCS on 2026-11-27)."""
@@ -1373,6 +1484,8 @@ class BoilAutoBuyer:
         exit, which is renewed nonstop meanwhile (user, 2026-11-28). Otherwise,
         or after challenge_wait_minutes, ChallengeError (nothing was sent)."""
         exit_ = self.main_exit if public else self.exit
+        if not exit_.stale:
+            self.check_family(exit_)  # a fresh clearance refused: same IP as the browser's?
         exit_.stale = True
         LOG.warning("Cloudflare challenge on %s via exit %s", url, exit_.name)
         if not (self.armed or self.one_off):
@@ -1460,11 +1573,9 @@ class BoilAutoBuyer:
         block_title = ""
         with self.chrome_lock:
             chrome = self.new_browser(str(self.cfg["browser_profile"]), int(self.cfg["browser_port"]), exit_)
-            clicker = None
-            if self.fox:
-                from .fox import TurnstileClicker
-
-                clicker = TurnstileClicker()
+            clicker = self.clicker()
+            # One reload when still stuck (an urgent try is short and starts a new browser instead).
+            reload_at = None if self.armed else float(self.cfg["clearance_reload_seconds"])
             try:
                 chrome.start()
                 # The profile keeps the last cf_clearance: while it is still good
@@ -1478,6 +1589,7 @@ class BoilAutoBuyer:
                         "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")}])
                 chrome.page.goto(urljoin(self.base_url, "cart.php?a=view"), wait_until="domcontentloaded",
                                  timeout=min(40.0, timeout) * 1000)
+                opened = time.monotonic()
                 # Passed: the cookie is set and the shop's own page is back (on the
                 # way the title is briefly a token, and the page navigates).
                 deadline = now + timeout
@@ -1495,8 +1607,21 @@ class BoilAutoBuyer:
                     if re.search(r"attention required|access denied|blocked", title, re.I):
                         block_title = title  # a block page, not a challenge
                         break
-                    if clicker is not None:
-                        clicker.maybe(chrome.page)
+                    clicker.maybe(chrome.page)
+                    if reload_at is not None and time.monotonic() - opened >= reload_at:
+                        reload_at = None
+                        LOG.warning("Cloudflare's challenge still up after %.0fs (exit %s): reloading once",
+                                    time.monotonic() - opened, exit_.name)
+                        self.save_debug("renew-%s" % exit_.name, chrome.page)
+                        try:
+                            chrome.page.reload(wait_until="domcontentloaded", timeout=20000)
+                        except Exception:
+                            LOG.debug("reload failed", exc_info=True)
+                        clicker = self.clicker()
+                if cookie is not None:
+                    self.note_browser_ip(exit_, chrome.page)
+                elif not block_title:
+                    self.save_debug("renew-%s-failed" % exit_.name, chrome.page)
                 # The user agent the page really sends (Chrome reduces it to
                 # Chrome/N.0.0.0; the clearance is tied to that exact string).
                 ua = ""
@@ -1813,14 +1938,18 @@ class BoilAutoBuyer:
             self.session.cookies.set(item["name"], item["value"], domain=item["domain"], path=item["path"])
         self._save_cookies()
 
-    def _bpage(self) -> SimpleNamespace:
+    def _bpage(self, reload_ok: bool = False) -> SimpleNamespace:
         """The page the buy browser is on, once it is loaded and past
-        Cloudflare's challenge (the browser passes that by itself). A block
-        page blocks the exit (the link stays armed, next try elsewhere)."""
+        Cloudflare's challenge (it passes by itself, or with a click on the
+        box). A block page blocks the exit (the link stays armed, next try
+        elsewhere). ``reload_ok``: a page this browser opened itself (a GET),
+        reloaded once if the challenge stays up browser_reload_seconds; never
+        a form post's answer, which a reload could send again."""
         page = self.buy_chrome.page
         deadline = time.monotonic() + float(self.cfg["browser_challenge_seconds"])
         challenged = False
         clicker = None
+        reload_at: Optional[float] = None
         while True:
             try:
                 page.wait_for_load_state("domcontentloaded")
@@ -1848,13 +1977,23 @@ class BoilAutoBuyer:
             if not challenged and text:
                 challenged = True
                 LOG.warning("buy browser: Cloudflare challenge on %s (exit %s), waiting", page.url, self.exit.name)
-                if self.fox:
-                    from .fox import TurnstileClicker
-
-                    clicker = TurnstileClicker()
+                clicker = self.clicker()
+                if reload_ok:
+                    reload_at = time.monotonic() + float(self.cfg["browser_reload_seconds"])
             if clicker is not None:
                 clicker.maybe(page)
+            if reload_at is not None and time.monotonic() >= reload_at:
+                reload_at = None
+                LOG.warning("buy browser: challenge still up after %gs: reloading once",
+                            float(self.cfg["browser_reload_seconds"]))
+                self.save_debug("buy-%s" % self.exit.name, page)
+                try:
+                    page.reload(wait_until="domcontentloaded")
+                except Exception:
+                    LOG.debug("reload failed", exc_info=True)
+                clicker = self.clicker()
             if time.monotonic() > deadline:
+                self.save_debug("buy-%s-failed" % self.exit.name, page)
                 self.exit.stale = True
                 self.stop_buy_browser()
                 raise ChallengeError("Cloudflare challenge in the buy browser not passed in %gs"
@@ -1868,7 +2007,7 @@ class BoilAutoBuyer:
         page = self.buy_browser()
         self.pace(spacing)
         page.goto(urljoin(self.base_url, url), wait_until="domcontentloaded")
-        return self._bpage()
+        return self._bpage(reload_ok=True)
 
     def _bclick(self, selector: str, arrived: Any, spacing: Any = None) -> SimpleNamespace:
         """Click ``selector`` (spaced like a request) and wait for the page whose URL ``arrived`` accepts."""

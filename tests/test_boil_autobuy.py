@@ -418,6 +418,7 @@ class BuyerTest(unittest.TestCase):
             "promo_file": str(Path(tmp) / "promo.json"),
             "alert_file": str(Path(tmp) / "alert.json"),
             "clearance_file": str(Path(tmp) / "clearance.json"),
+            "debug_dir": str(Path(tmp) / "debug"),
             "page_spacing_seconds": 0, "order_spacing_seconds": 0, "configure_spacing_seconds": 0,
         }}
         with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), \
@@ -1638,6 +1639,132 @@ class BuyerTest(unittest.TestCase):
                 self.assertFalse(buyer.refresh_clearance())
                 self.assertAlmostEqual(clock[0], 11, delta=1)  # buying: 11 s, then a fresh try
             self.assertEqual(gotos, [40000, 11000])
+
+    def test_stuck_renewal_clicks_the_box_reloads_once_and_keeps_the_page(self):
+        import watcher.fac_autobuy as fa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.buyer(tmp, FakeSite())
+            pages = []
+
+            class StuckChrome:  # stops at "Verify you are human"
+                def __init__(self, *args):
+                    self.page = mock.Mock()
+                    self.page.context.cookies.return_value = []
+                    self.page.title.return_value = "Just a moment..."
+                    self.page.content.return_value = "<title>Just a moment...</title>"
+                    box = mock.Mock(url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x")
+                    box.frame_element.return_value.bounding_box.return_value = {"x": 100, "y": 200, "width": 300, "height": 65}
+                    self.page.frames = [box]
+                    pages.append(self.page)
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            clock = [0.0]
+            with patch.dict(ba.os.environ, {"DISPLAY": ":99"}), \
+                    patch.object(ba.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(fa, "chrome_executable", return_value="chromium"), \
+                    patch.object(fa, "ChromeSession", StuckChrome):
+                self.assertFalse(buyer.refresh_clearance())
+                # Plain Chromium glides the mouse to the box before each click.
+                self.assertGreaterEqual(pages[0].mouse.click.call_count, 2)
+                self.assertTrue(pages[0].mouse.move.called)
+                self.assertEqual(pages[0].reload.call_count, 1)
+                saved = sorted(p.name for p in (Path(tmp) / "debug").glob("*.html"))
+                self.assertEqual(len(saved), 2)  # before the reload, and when given up
+                self.assertTrue(saved[0].endswith("renew-main.html") or saved[1].endswith("renew-main.html"))
+                # Links armed: the short urgent try has no reload (a new browser follows).
+                buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+                self.assertFalse(buyer.refresh_clearance())
+                self.assertEqual(pages[1].reload.call_count, 0)
+
+    def test_renewal_notes_the_ip_cloudflare_saw_and_the_wrong_family(self):
+        import watcher.fac_autobuy as fa
+
+        class FakeChrome:
+            def __init__(self, ip, *args):
+                self.page = mock.Mock()
+                self.page.context.cookies.return_value = [{"name": "cf_clearance", "value": "fresh"}]
+                self.page.title.return_value = "購物車 - BOILCLOUD"
+                self.page.evaluate.side_effect = lambda js: (
+                    "fl=1\nip=%s\nts=1\n" % ip if "cdn-cgi/trace" in js else "Mozilla/5.0 Chrome/148.0.0.0")
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.buyer(tmp, FakeSite())
+            with patch.dict(ba.os.environ, {"DISPLAY": ":99"}), patch.object(ba.time, "sleep"), \
+                    patch.object(fa, "chrome_executable", return_value="chromium"):
+                with patch.object(fa, "ChromeSession", lambda *a: FakeChrome("42.2.135.41")):
+                    self.assertTrue(buyer.refresh_clearance())
+                self.assertEqual(buyer.main_exit.ip, "42.2.135.41")
+                self.assertEqual(buyer.sent, [])
+                with patch.object(fa, "ChromeSession", lambda *a: FakeChrome("2404:c804::41")):
+                    self.assertTrue(buyer.refresh_clearance())
+                    self.assertTrue(buyer.refresh_clearance())
+            self.assertEqual(len(buyer.sent), 1)  # told once
+            self.assertIn("走的是 IPv6", buyer.sent[0])
+            self.assertIn("应该走 IPv4", buyer.sent[0])
+
+    def test_fresh_clearance_challenged_compares_browser_and_http_ip(self):
+        class Inline:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            main = buyer.main_exit
+            main.ip = "42.2.135.41"
+            http = mock.MagicMock()
+            http.get.return_value = resp("fl=1\nip=2404:c804::41\n")
+            buyer.session.request = mock.Mock(return_value=self.challenge())
+            with patch.object(ba.threading, "Thread", Inline), patch.object(buyer, "_new_session", return_value=http):
+                with self.assertRaises(ba.ChallengeError):
+                    buyer.request("GET", "cart.php?a=view")
+            self.assertIn("IPv4 和 IPv6 混用", buyer.sent[0])
+            self.assertIn("42.2.135.41", buyer.sent[0])
+            # Same IP from both: nothing to tell; an old clearance: not compared.
+            buyer.sent.clear()
+            main.stale, http.get.return_value = False, resp("ip=42.2.135.41\n")
+            with patch.object(ba.threading, "Thread", Inline), patch.object(buyer, "_new_session", return_value=http):
+                with self.assertRaises(ba.ChallengeError):
+                    buyer.request("GET", "cart.php?a=view")
+                main.stale, main.at = False, time.time() - 20 * 60
+                with self.assertRaises(ba.ChallengeError):
+                    buyer.request("GET", "cart.php?a=view")
+            self.assertEqual(buyer.sent, [])
+            self.assertEqual(http.get.call_count, 2)
+
+    def test_buy_browser_reloads_only_a_page_it_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.buyer(tmp, FakeSite())
+            clock = [0.0]
+            with patch.object(ba.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]):
+                for reload_ok, reloads in ((True, 1), (False, 0)):
+                    chrome = mock.Mock()
+                    chrome.page.title.return_value = "Just a moment..."
+                    chrome.page.content.return_value = "<title>Just a moment...</title>"
+                    chrome.page.url = BASE + "cart.php?a=view"
+                    chrome.page.frames = []
+                    buyer.buy_chrome = chrome
+                    with self.assertRaises(ba.ChallengeError):
+                        buyer._bpage(reload_ok=reload_ok)
+                    # A form post's answer (checkout) is never reloaded: it could be sent again.
+                    self.assertEqual(chrome.page.reload.call_count, reloads)
+            self.assertEqual(len(list((Path(tmp) / "debug").glob("*.html"))), 3)
 
     def test_invoice_and_service_status(self):
         self.assertEqual(ba.invoice_status(invoice_page("已退款")), "Refunded")
