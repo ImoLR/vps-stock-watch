@@ -35,6 +35,15 @@
       "settings": {
         "udp": false
       }
+    },
+    {
+      "tag": "manian",
+      "listen": "127.0.0.1",
+      "port": 1192,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
     }
   ],
   "outbounds": [
@@ -76,6 +85,19 @@
           }
         ]
       }
+    },
+    {
+      "tag": "manian-v6",
+      "protocol": "socks",
+      "targetStrategy": "ForceIPv6",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 1101
+          }
+        ]
+      }
     }
   ],
   "routing": {
@@ -100,6 +122,13 @@
           "pqstw"
         ],
         "outboundTag": "pqstw-v6"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "manian"
+        ],
+        "outboundTag": "manian-v6"
       }
     ]
   }

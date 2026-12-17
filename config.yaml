@@ -253,14 +253,18 @@ boil_autobuy:
   # TCS SeedNet (boil-egress :1082) is kept for other accounts.
   proxy: socks5://127.0.0.1:1089
   exit_name: hk99u
-  # In order (user, 2026-12-17): every IPv4 line first (HK99U, 158, 马年 once
-  # it is set up), then the same boxes over IPv6 as a last resort, through
+  # In order (user, 2026-12-17): every IPv4 line first (HK99U, 158, 马年),
+  # then the same boxes over IPv6 as a last resort, through
   # boil-exit-v6 (xray: BOIL's IPv6 address handed to the same SSH tunnel;
-  # `via` = that tunnel, down with it).
+  # `via` = that tunnel, down with it). 马年 (BOIL 马年 HiNet, the box that also
+  # carries dmit-egress :1081): boil-exit-manian.service :1101, restricted key,
+  # added 2026-12-17 while the vendor's maintenance (till 12-18) still ran.
   backup_exits:
     - {name: "158", proxy: "socks5://127.0.0.1:1090"}
+    - {name: manian, proxy: "socks5://127.0.0.1:1101"}
     - {name: hk99u-v6, proxy: "socks5://127.0.0.1:1189", family: ipv6, via: hk99u}
     - {name: 158-v6, proxy: "socks5://127.0.0.1:1190", family: ipv6, via: "158"}
+    - {name: manian-v6, proxy: "socks5://127.0.0.1:1192", family: ipv6, via: manian}
   # 2026-11-28 (user): no hourly bursts; BOIL's TG post comes with the stock.
   bursts: false
   # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links

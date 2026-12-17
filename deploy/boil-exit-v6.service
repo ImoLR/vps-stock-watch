@@ -1,6 +1,6 @@
 [Unit]
-Description=IPv6 relays for BOIL's last-resort exits: xray resolves BOIL's IPv6 address here and hands it to the exit's SSH tunnel (:1189 -> HK99U :1089, :1190 -> 158 :1090, :1191 -> PQS :1091), so the box goes out over its IPv6
-After=network-online.target boil-exit-hk99u.service boil-exit-158.service boil-exit-pqstw.service
+Description=IPv6 relays for BOIL's last-resort exits: xray resolves BOIL's IPv6 address here and hands it to the exit's SSH tunnel (:1189 -> HK99U :1089, :1190 -> 158 :1090, :1191 -> PQS :1091, :1192 -> 马年 :1101), so the box goes out over its IPv6
+After=network-online.target boil-exit-hk99u.service boil-exit-158.service boil-exit-pqstw.service boil-exit-manian.service
 Wants=network-online.target
 
 [Service]

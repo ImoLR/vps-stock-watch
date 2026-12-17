@@ -1115,8 +1115,8 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   - **IPv4/IPv6 混用**：浏览器过验证后，在同一页面读一次 `/cdn-cgi/trace`，记下 Cloudflare 看到的 IP（日志「Cloudflare sees the browser as」）。
     不是 `exit_family`（IPv4）就发一次 TG。普通 HTTP 带着 5 分钟内刚拿到的通行证还被要求验证时，在后台用 HTTP 也读一次 trace 跟浏览器的比：
     IPv4/IPv6 不一样（通行证对不上，会一直要验证）或动态 IP 刚换了，都发 TG；一样就只记日志。不占下单的时间。
-- **IPv6 当最后的备用（2026-12-17 起，用户）**：下单先走 IPv4，按顺序 HK99U → 158 →（马年，等它恢复后接上），都不行才用
-  同几台的 IPv6：`hk99u-v6`（:1189）、`158-v6`（:1190）。`boil-exit-v6.service` 是一个 xray（`deploy/boil-exit-v6.json`），
+- **IPv6 当最后的备用（2026-12-17 起，用户）**：下单先走 IPv4，按顺序 HK99U → 158 → 马年，都不行才用
+  同几台的 IPv6：`hk99u-v6`（:1189）、`158-v6`（:1190）、`manian-v6`（:1192）。马年 12-17 接上：`boil-exit-manian.service`（:1101，A 号那把钥匙，但在马年上限制成只能连 BOIL 和验证域名，IPv6 地址也写死，跟 PQS 一样；那台同时跑 DMIT 的 `dmit-egress` :1081），马年上 gai.conf 也改成优先 IPv4（DMIT 那条隧道重连后也会走 IPv4）。当天未登录实测：IPv4 114.41.234.172 浏览器 11 秒过、IPv6 9 秒过，购物车 200。注意：BOIL 机器上的 FLVX 落地节点内置规则会挡用户代理访问 `boil.network`，SSH 隧道不经过它，不受影响。`boil-exit-v6.service` 是一个 xray（`deploy/boil-exit-v6.json`），
   在本机把 BOIL 和验证域名解析成 IPv6 地址（`targetStrategy: ForceIPv6`），交给同一条 SSH 隧道，出口机就用它的 IPv6 连过去。
   `backup_exits` 里写 `family: ipv6`（IP 检查按这个，不报「走了 IPv6」）和 `via`（骑在哪条隧道上：那条断了它也算断）。
   实测 12-17：HK99U IPv6 普通 Chromium 8.7 秒过验证。PQS、TCS 的钥匙只放行 `cloud.boil.network` 这个名字，直接给 IPv6 地址会被拒，
