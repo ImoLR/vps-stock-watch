@@ -1103,8 +1103,10 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   刚发出 10 分钟内就被置顶的新帖不重复处理（发帖时已经处理过）。
 - **Cloudflare 变严（2026-12-17 起，用户：商家放货时一般会调高等级）**：
   - **点勾选框**：验证停在「Verify you are human」时，每个浏览器都会去点：Camoufox 本来就会；普通 Chromium（A 续通行证、B 下单）
-    现在也点，先像 FAC 那样把鼠标分十几步移过去再点（`fox.click_turnstile(move=True)`）。验证页出现 4 秒还没自己过才点，
-    没有验证页时什么都不做，所以不拖慢正常流程；要点的时候多约 0.3–0.5 秒。
+    现在也点，先像 FAC 那样把鼠标分十几步移过去再点（`fox.click_turnstile(move=True)`）。从**页面打开**算起，Chromium 6 秒、
+    Camoufox 4 秒还没自己过才点，没有验证页时什么都不做；要点的时候多约 0.3–0.5 秒。（第一版从浏览器启动就开始算，等于
+    验证还在自己转时就点了，两次续通行证 14、20 秒，平时中位 9 秒，所以改了。）12-20 10:00 一次性的
+    `boil-click-report-20261220` 会把改前改后的续通行证时间发到 TG。
   - **刷新一次**：续通行证时验证 `clearance_reload_seconds`（20 秒）还没过，就在同一个浏览器里刷新一次再等（抢购中那种 11 秒的
     急续不刷新，它本来就会关掉重开新浏览器）。下单浏览器只刷新**自己打开**的页面（`_bgoto`），验证 `browser_reload_seconds`（12 秒）
     还没过就刷新一次；**表单提交后的页面（配置页「繼續」、结账、完成訂購）绝不刷新**，免得把订单再提交一次。还不过就照旧放弃这次、换出口。
@@ -1113,6 +1115,18 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   - **IPv4/IPv6 混用**：浏览器过验证后，在同一页面读一次 `/cdn-cgi/trace`，记下 Cloudflare 看到的 IP（日志「Cloudflare sees the browser as」）。
     不是 `exit_family`（IPv4）就发一次 TG。普通 HTTP 带着 5 分钟内刚拿到的通行证还被要求验证时，在后台用 HTTP 也读一次 trace 跟浏览器的比：
     IPv4/IPv6 不一样（通行证对不上，会一直要验证）或动态 IP 刚换了，都发 TG；一样就只记日志。不占下单的时间。
+- **IPv6 当最后的备用（2026-12-17 起，用户）**：下单先走 IPv4，按顺序 HK99U → 158 →（马年，等它恢复后接上），都不行才用
+  同几台的 IPv6：`hk99u-v6`（:1189）、`158-v6`（:1190）。`boil-exit-v6.service` 是一个 xray（`deploy/boil-exit-v6.json`），
+  在本机把 BOIL 和验证域名解析成 IPv6 地址（`targetStrategy: ForceIPv6`），交给同一条 SSH 隧道，出口机就用它的 IPv6 连过去。
+  `backup_exits` 里写 `family: ipv6`（IP 检查按这个，不报「走了 IPv6」）和 `via`（骑在哪条隧道上：那条断了它也算断）。
+  实测 12-17：HK99U IPv6 普通 Chromium 8.7 秒过验证。PQS、TCS 的钥匙只放行 `cloud.boil.network` 这个名字，直接给 IPv6 地址会被拒，
+  所以 C、D 还没有 IPv6 备用；tw61（B）那个节点没有 IPv6。
+- **B 号出口自动跟订阅（2026-12-17 起，用户）**：12-17 发现 tw61 一连就断：订阅里 TW-4789 的入口地址变了
+  （45.78.30.28 → 156.224.29.157），节点本身没变。`tw-sub-refresh.timer` 每 3 小时跑 `watcher/tw_sub_refresh.py`：拉订阅
+  （链接在 `data/tw_sub/sub.url`，不进 git），节点的入口地址 / UUID / path 变了就改 `/etc/boil-exit-tw61/config.json`（先备份）、
+  重启、测试；测试走 1.1.1.1，不碰 BOIL（B 号休眠）。节点没了或出口不是 61.61.100.10，就一个一个试订阅里的其他节点（隔 3 秒），
+  找到出口是 61.61.100.10 的就换过去。TG：09:20 那次发每日小结，改了东西或修不好时马上发（00:20–06:20 只记日志，修不好除外）。
+  每次结果记在 `data/tw_sub/history.jsonl`，用来看订阅一般什么时候变。
 - **抢购时停语音服务（2026-12-17 起，用户）**：newbox104 上的语音服务 `stt-gw`（约 2 GB）在抢购时停掉，给各账号的浏览器腾内存，
   抢完再开回来，两次都发 TG（🔇 / 🔊）。由 `boil-voice-guard.service`（`watcher/voice_guard.py`，config `voice_guard`）负责，
   只读警戒窗口文件和各账号的状态文件（账号把手上的开抢链接写进状态的 `armed`），不碰 BOIL。

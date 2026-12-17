@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh the TW campus subscription for BOIL account B's exit (boil-exit-tw61) and keep its node on 61.61.100.10 (watcher.tw_sub_refresh)
+After=network-online.target boil-exit-tw61.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/root/projects/vps-stock-watch/vps-stock-watch
+EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
+# Writes /etc/boil-exit-tw61/config.json and restarts boil-exit-tw61 when the node changed.
+ExecStart=/root/projects/vps-stock-watch/vps-stock-watch/.venv/bin/python -m watcher.tw_sub_refresh --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
+# A search through every node (one at a time) takes up to ~25 min.
+TimeoutStartSec=45min
+PrivateTmp=true

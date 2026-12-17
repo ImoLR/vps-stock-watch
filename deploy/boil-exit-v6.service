@@ -1,0 +1,16 @@
+[Unit]
+Description=IPv6 relays for BOIL's last-resort exits: xray resolves BOIL's IPv6 address here and hands it to the exit's SSH tunnel (:1189 -> HK99U :1089, :1190 -> 158 :1090), so the box goes out over its IPv6
+After=network-online.target boil-exit-hk99u.service boil-exit-158.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# /etc/boil-exit-v6/config.json = deploy/boil-exit-v6.json
+ExecStart=/usr/local/bin/xray run -c /etc/boil-exit-v6/config.json
+Restart=always
+RestartSec=5s
+DynamicUser=true
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target

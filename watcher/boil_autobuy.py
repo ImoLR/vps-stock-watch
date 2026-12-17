@@ -366,11 +366,13 @@ class Exit:
     """One way out to BOIL (an SSH -D tunnel) and its own Cloudflare clearance
     (cf_clearance is tied to the IP and the user agent)."""
 
-    def __init__(self, name: str, proxy: str, path: Path, main: bool = False):
+    def __init__(self, name: str, proxy: str, path: Path, main: bool = False, family: str = "", via: str = ""):
         self.name = name
         self.proxy = proxy
         self.path = path
         self.main = main
+        self.family = family  # the IP family BOIL must see here (default: exit_family)
+        self.via = via        # an IPv6 relay: the IPv4 exit whose tunnel it rides on
         self.ua = ""
         self.cookie: Optional[Dict[str, Any]] = None
         self.at = 0.0                     # time.time() of the last renewal
@@ -1024,7 +1026,8 @@ class BoilAutoBuyer:
         self.main_exit = Exit(str(cfg["exit_name"]), str(cfg.get("proxy") or "").strip(), clearance_path, main=True)
         self.exits = [self.main_exit] + [
             Exit(str(item["name"]), str(item["proxy"]).strip(),
-                 clearance_path.with_name("%s_%s%s" % (clearance_path.stem, item["name"], clearance_path.suffix)))
+                 clearance_path.with_name("%s_%s%s" % (clearance_path.stem, item["name"], clearance_path.suffix)),
+                 family=str(item.get("family") or ""), via=str(item.get("via") or ""))
             for item in (cfg["backup_exits"] or []) if self.main_exit.proxy]
         # The configured main exit; after a fail-over it becomes main again
         # once it can be used and no sale is near (see go_home).
@@ -1113,10 +1116,13 @@ class BoilAutoBuyer:
 
     def clicker(self) -> Any:
         """Clicks Cloudflare's box when a challenge stops at it (see
-        browser_reload_seconds); plain Chromium glides the mouse there first."""
+        browser_reload_seconds), counted from the page being open: plain
+        Chromium after 6 s (as the FAC buyer; it usually passes by itself in
+        ~5 s, and an early click on the spinner only slowed it: 14 and 20 s
+        vs a 9 s median on 2026-12-17), gliding the mouse there first."""
         from .fox import TurnstileClicker
 
-        return TurnstileClicker(move=not self.fox)
+        return TurnstileClicker(move=not self.fox) if self.fox else TurnstileClicker(first=6.0, every=12.0, move=True)
 
     def save_debug(self, label: str, page: Any) -> None:
         """Keep a stuck challenge page (HTML + screenshot) for a look later."""
@@ -1151,7 +1157,7 @@ class BoilAutoBuyer:
         if ip != exit_.ip:
             LOG.info("exit %s: Cloudflare sees the browser as %s", exit_.name, ip)
         exit_.ip = ip
-        want, kind = str(self.cfg["exit_family"] or ""), ip_kind(ip)
+        want, kind = str(exit_.family or self.cfg["exit_family"] or ""), ip_kind(ip)
         if want and kind != want and kind not in exit_.told_family:
             exit_.told_family.add(kind)
             label = {"ipv4": "IPv4", "ipv6": "IPv6"}
@@ -1286,6 +1292,12 @@ class BoilAutoBuyer:
         self.next_tunnel_check = now + float(self.cfg["tunnel_check_seconds"])
         for exit_ in self.exits:
             if not exit_.proxy:
+                continue
+            if exit_.via:
+                # An IPv6 relay's own port is always up: it is down with the tunnel it rides on.
+                base = next((e for e in self.exits if e.name == exit_.via), None)
+                if base is not None and base.tunnel_lost is not None:
+                    exit_.down_until = max(exit_.down_until, now + float(self.cfg["tunnel_check_seconds"]) + 5)
                 continue
             role = "日常出口" if exit_ is self.home else "备用出口"
             if socks_up(exit_.proxy):
@@ -1573,7 +1585,6 @@ class BoilAutoBuyer:
         block_title = ""
         with self.chrome_lock:
             chrome = self.new_browser(str(self.cfg["browser_profile"]), int(self.cfg["browser_port"]), exit_)
-            clicker = self.clicker()
             # One reload when still stuck (an urgent try is short and starts a new browser instead).
             reload_at = None if self.armed else float(self.cfg["clearance_reload_seconds"])
             try:
@@ -1590,6 +1601,7 @@ class BoilAutoBuyer:
                 chrome.page.goto(urljoin(self.base_url, "cart.php?a=view"), wait_until="domcontentloaded",
                                  timeout=min(40.0, timeout) * 1000)
                 opened = time.monotonic()
+                clicker = self.clicker()  # its wait counts from the open page, not the browser start
                 # Passed: the cookie is set and the shop's own page is back (on the
                 # way the title is briefly a token, and the page navigates).
                 deadline = now + timeout

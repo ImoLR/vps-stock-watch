@@ -253,8 +253,14 @@ boil_autobuy:
   # TCS SeedNet (boil-egress :1082) is kept for other accounts.
   proxy: socks5://127.0.0.1:1089
   exit_name: hk99u
+  # In order (user, 2026-12-17): every IPv4 line first (HK99U, 158, 马年 once
+  # it is set up), then the same boxes over IPv6 as a last resort, through
+  # boil-exit-v6 (xray: BOIL's IPv6 address handed to the same SSH tunnel;
+  # `via` = that tunnel, down with it).
   backup_exits:
     - {name: "158", proxy: "socks5://127.0.0.1:1090"}
+    - {name: hk99u-v6, proxy: "socks5://127.0.0.1:1189", family: ipv6, via: hk99u}
+    - {name: 158-v6, proxy: "socks5://127.0.0.1:1190", family: ipv6, via: "158"}
   # 2026-11-28 (user): no hourly bursts; BOIL's TG post comes with the stock.
   bursts: false
   # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links
@@ -356,6 +362,17 @@ voice_guard:
   unit: stt-gw.service
   max_minutes: 15
   order_grace_minutes: 3
+
+# Account B's exit (boil-exit-tw61: the TW campus VLESS subscription's node
+# on 61.61.100.10): the subscription is fetched every 3 hours, a changed
+# entry address / UUID / path is put into the tunnel's config, and a node
+# gone or off that IP makes it look for another node on it (user,
+# 2026-12-17: the entry address changed and B's tunnel died unnoticed).
+# Telegram: morning summary + changes/problems. tw-sub-refresh.timer.
+tw_sub_refresh:
+  enabled: true
+  node: TW-4789
+  want_ip: 61.61.100.10
 
 suspicious_keywords:
   - test

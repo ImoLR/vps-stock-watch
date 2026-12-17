@@ -1715,6 +1715,24 @@ class BuyerTest(unittest.TestCase):
             self.assertIn("走的是 IPv6", buyer.sent[0])
             self.assertIn("应该走 IPv4", buyer.sent[0])
 
+    def test_ipv6_last_resort_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            v6 = ba.Exit("hk99u-v6", "socks5://127.0.0.1:1189", Path(tmp) / "c_v6.json", family="ipv6", via="main")
+            buyer.exits.append(v6)
+            page = mock.Mock()
+            page.evaluate.return_value = "ip=2404:c804::41\n"
+            buyer.note_browser_ip(v6, page)
+            self.assertEqual((v6.ip, buyer.sent), ("2404:c804::41", []))  # IPv6 is what it is for
+            buyer.note_browser_ip(buyer.main_exit, page)
+            self.assertIn("走的是 IPv6", buyer.sent[0])
+            # The relay's own port answers, but the tunnel it rides on is down: so is it.
+            up = lambda proxy: not proxy.endswith(":1082")
+            with patch.object(ba, "socks_up", side_effect=up):
+                buyer.watch_tunnels()
+            self.assertGreater(v6.down_until, time.monotonic())
+            self.assertFalse(buyer.exit_ok(v6))
+
     def test_fresh_clearance_challenged_compares_browser_and_http_ip(self):
         class Inline:
             def __init__(self, target, **kwargs):
@@ -1759,6 +1777,7 @@ class BuyerTest(unittest.TestCase):
                     chrome.page.content.return_value = "<title>Just a moment...</title>"
                     chrome.page.url = BASE + "cart.php?a=view"
                     chrome.page.frames = []
+                    chrome.page.context.cookies.return_value = []
                     buyer.buy_chrome = chrome
                     with self.assertRaises(ba.ChallengeError):
                         buyer._bpage(reload_ok=reload_ok)

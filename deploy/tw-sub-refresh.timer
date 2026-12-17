@@ -1,0 +1,11 @@
+[Unit]
+Description=Every 3 hours: refresh the TW campus subscription for BOIL account B's exit
+
+[Timer]
+# 09:20 (TW) sends the daily summary; 00:20-06:20 runs only log.
+OnCalendar=*-*-* 00/3:20:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target
