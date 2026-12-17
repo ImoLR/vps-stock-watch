@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, Tag
@@ -58,9 +59,40 @@ class DmitProvider(BaseProvider):
         urls = ["https://www.dmit.io/cart.php?a=add&pid=%s" % spec["pid"] for spec in specs]
         pages = self._browser_pages(urls)
         products = []
+        unread = 0
         for spec, url, (final_url, page_html) in zip(specs, urls, pages):
-            products.append(self._watched_product(spec, url, final_url, page_html))
+            try:
+                products.append(self._watched_product(spec, url, final_url, page_html))
+            except ParseError as exc:
+                # One odd page no longer fails the whole round (2026-12-17,
+                # user): it keeps its last state, and the page is saved.
+                unread += 1
+                LOG.warning("dmit: %s", exc)
+                self._save_debug("parse-pid%s" % spec["pid"], page_html)
+                products.append(
+                    Product(
+                        provider=self.name,
+                        product_id=str(spec["pid"]),
+                        name=str(spec.get("name") or "DMIT PID %s" % spec["pid"]),
+                        url=url,
+                        available=False,
+                        metadata={"unread": True},
+                    )
+                )
+        if unread == len(specs):
+            raise ParseError("no DMIT order page had a recognized stock signal")
         return products
+
+    def fill_snapshot(self, products: List[Product], previous_state: Dict[str, Any]) -> List[Product]:
+        """An unread PID keeps its last stored state (dropped if it has none)."""
+        old_products = previous_state.get("products") or {}
+        filled = []
+        for product in products:
+            if not product.metadata.get("unread"):
+                filled.append(product)
+            elif product.key in old_products:
+                filled.append(Product.from_dict(old_products[product.key]))
+        return filled
 
     def _watched_product(self, spec: Dict[str, Any], url: str, final_url: str, page_html: str) -> Product:
         pid = str(spec["pid"])
@@ -151,15 +183,37 @@ class DmitProvider(BaseProvider):
                         loaded_at = time.monotonic()
                         page.goto(url, wait_until="domcontentloaded", timeout=wait_ms)
                         # The Cloudflare check page swaps itself for the real one.
-                        page.wait_for_function(
-                            "() => !/just a moment/i.test(document.title)", timeout=wait_ms
-                        )
+                        # Not passed in time: one reload and a second wait (2026-12-17,
+                        # user), as a person would do; still stuck = the round fails.
+                        passed = self._wait_challenge(page, self.timeout)
+                        if not passed:
+                            first_wait = time.monotonic() - loaded_at
+                            LOG.warning("dmit: Cloudflare still checking %s after %.0f s, reloading once", url, first_wait)
+                            self._save_debug("challenge-%d" % index, self._page_html(page), page)
+                            page.reload(wait_until="domcontentloaded", timeout=wait_ms)
+                            passed = self._wait_challenge(
+                                page, float(self.config.get("challenge_retry_seconds", self.timeout))
+                            )
+                        if not passed:
+                            self._save_debug("challenge-%d-reload" % index, self._page_html(page), page)
+                            raise FetchError(
+                                "Cloudflare check not passed for %s in %.0f s (one reload)"
+                                % (url, time.monotonic() - loaded_at),
+                                blocked=True,
+                            )
                         page.wait_for_timeout(int(self.config.get("browser_settle_ms", 1500)))
                         text = page.content()
                         if is_challenge_page(text) and "product-title" not in text and "out of stock" not in text.lower():
+                            self._save_debug("blocked-%d" % index, text, page)
                             raise FetchError("browser received a challenge page for %s" % url, blocked=True)
                         results.append((page.url, text))
-                        LOG.debug("dmit: %s in %.1f s", url, time.monotonic() - loaded_at)
+                        took = time.monotonic() - loaded_at
+                        # Logged so the usual Cloudflare time is known (first page
+                        # carries the check; later ones only when slow).
+                        LOG.log(
+                            logging.INFO if index == 0 or took > 15 else logging.DEBUG,
+                            "dmit: %s loaded in %.1f s", url, took,
+                        )
                 finally:
                     browser.close()
         except PlaywrightError as exc:
@@ -168,6 +222,55 @@ class DmitProvider(BaseProvider):
                 blocked=True,
             ) from exc
         return results
+
+    def _wait_challenge(self, page: Any, seconds: float) -> bool:
+        """Wait until the page is DMIT's own (or a block page, read later).
+        A Turnstile box that stops at "Verify you are human" gets a mouse
+        click, as on FAC since 2026-12-07."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        from ..fox import TurnstileClicker
+
+        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3)
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                title = page.title()
+                if not re.search(r"just a moment|请稍候|請稍候", title, re.I):
+                    text = page.content()
+                    lowered = text.lower()
+                    if "product-title" in text or "out of stock" in lowered or not is_challenge_page(text):
+                        return True
+                    if "why have i been blocked" in lowered or "attention required" in lowered:
+                        return True  # a block page: no point waiting
+                clicker.maybe(page)
+            except PlaywrightError:
+                pass  # navigating between the check and the page
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+    @staticmethod
+    def _page_html(page: Any) -> str:
+        try:
+            return page.content()
+        except Exception:
+            return ""
+
+    def _save_debug(self, label: str, html: str, page: Any = None) -> None:
+        """Keep the odd page (and a screenshot) for a look later; newest 40 files."""
+        folder = Path(str(self.config.get("debug_dir", "data/debug/dmit")))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = folder / ("%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), label))
+            stem.with_suffix(".html").write_text(html or "", encoding="utf-8")
+            if page is not None:
+                page.screenshot(path=str(stem.with_suffix(".png")), timeout=5000)
+            files = sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime)
+            for old in files[:-40]:
+                old.unlink()
+        except Exception:
+            LOG.debug("dmit: could not save the debug page", exc_info=True)
 
     def additional_changes(self, products: List[Product], previous_state: Dict[str, Any]) -> List[Change]:
         """A watched PID that now sells something else (DMIT reuses PIDs)."""

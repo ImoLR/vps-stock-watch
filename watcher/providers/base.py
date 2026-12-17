@@ -63,6 +63,12 @@ class BaseProvider(ABC):
     def restore_state(self, provider_state: Dict[str, Any]) -> None:
         """Seed in-memory caches from the saved state once, at startup."""
 
+    def fill_snapshot(
+        self, products: List[Product], previous_state: Dict[str, Any]
+    ) -> List[Product]:
+        """Let a provider put back products it could not read this round."""
+        return products
+
     def validate_snapshot(
         self, products: List[Product], previous_state: Dict[str, Any]
     ) -> None:

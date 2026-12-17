@@ -84,6 +84,27 @@ class DmitWatchTest(unittest.TestCase):
         self.assertFalse(provider.should_notify(Change(ChangeType.PRICE, wee, first_read, ["pricing"])))
         self.assertFalse(provider.should_notify(Change(ChangeType.REMOVED, wee)))
 
+    def test_unreadable_page_keeps_its_last_state(self):
+        odd = "<html><body><h1>Something else</h1></body></html>"
+        provider = self.provider([("u", odd), ("u", SOLD_OUT), (CONFPRODUCT, IN_STOCK.replace("HKG.AN5.Pro.MICRO", "TYO.AS3.Pro.TINY"))])
+        provider._save_debug = mock.Mock()
+        products = provider.fetch_products()
+        self.assertTrue(products[0].metadata["unread"])
+        provider._save_debug.assert_called_once()
+        old_micro = Product("dmit", "126", "HKG.Pro.MICRO", available=True, pricing={"annually": "$1 USD"})
+        filled = provider.fill_snapshot(products, {"products": {old_micro.key: old_micro.to_dict()}})
+        self.assertEqual([p.product_id for p in filled], ["126", "186", "138"])
+        self.assertTrue(filled[0].available)  # last stored state, no sold-out/removed alert
+        self.assertNotIn("unread", filled[0].metadata)
+        # Never stored before: left out (no REMOVED either, it was never known).
+        self.assertEqual([p.product_id for p in provider.fill_snapshot(products, {"products": {}})], ["186", "138"])
+
+    def test_all_pages_unreadable_fail_the_round(self):
+        provider = self.provider([("u", "<html><body>?</body></html>")] * 3)
+        provider._save_debug = mock.Mock()
+        with self.assertRaises(Exception):
+            provider.fetch_products()
+
     def test_sold_out_prices_are_kept(self):
         provider = self.provider([(CONFPRODUCT, IN_STOCK), ("u", SOLD_OUT), ("u", SOLD_OUT)])
         provider.fetch_products()

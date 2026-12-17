@@ -318,6 +318,7 @@ class WatcherApp:
             products = self._fetch_products(provider)
             with self._lock:
                 previous_state = deepcopy(self.store.provider(provider.name))
+            products = provider.fill_snapshot(products, previous_state)
             provider.validate_snapshot(products, previous_state)
             additional_changes = provider.additional_changes(products, previous_state)
             with self._lock:

@@ -397,8 +397,11 @@ providers:
     proxy: socks5://127.0.0.1:1081
     interval_seconds: 1800
     timeout_seconds: 45
+    # 12-17: Cloudflare not through in 45 s -> one reload + another 45 s
+    # (Turnstile box clicked if it stops); odd pages land in data/debug/dmit
+    challenge_retry_seconds: 45
     isolate_process: true
-    scan_timeout_seconds: 300
+    scan_timeout_seconds: 420
     scan_memory_high_mb: 700
     scan_memory_max_mb: 800
     failure_retry_seconds: 300
