@@ -1,0 +1,23 @@
+[Unit]
+Description=Stops the voice service (stt-gw) while a BOIL sale runs and starts it again after (watcher.voice_guard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/projects/vps-stock-watch/vps-stock-watch
+EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
+ExecStart=/root/projects/vps-stock-watch/vps-stock-watch/.venv/bin/python -m watcher.voice_guard --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
+Restart=on-failure
+RestartSec=10s
+# On stop it starts the voice again if it turned it off (systemctl start).
+TimeoutStopSec=60
+PrivateTmp=true
+ProtectHome=read-only
+ReadWritePaths=/root/projects/vps-stock-watch/vps-stock-watch/data
+MemoryMax=150M
+
+[Install]
+WantedBy=multi-user.target

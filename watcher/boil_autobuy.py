@@ -3037,7 +3037,8 @@ class BoilAutoBuyer:
                         self.blocked(exc)
                     except Exception:
                         LOG.exception("login check failed")
-                self.beat(state="watching", detail=self.idle_detail())
+                # The armed links tell the voice guard when a sale is over.
+                self.beat(state="watching", detail=self.idle_detail(), armed=sorted(self.armed))
                 # Triggers are looked for more often while a sale may be near.
                 time.sleep(0.2 if self.rushing() or alert_every(str(self.cfg["alert_file"])) else 1)
         finally:

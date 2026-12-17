@@ -345,6 +345,18 @@ boil_autobuy:
       wake_slot: 3  # 10-20 s after C
       backup_exits: []
 
+# The voice service (stt-gw, ~2 GB) is stopped while a BOIL sale runs so the
+# buyers' browsers have the memory, and started again once the sale is over:
+# nobody ordering and every armed link bought or dropped (sold out after the
+# 60 s rush), or, with no link at all, every alert window over; at most
+# max_minutes (user, 2026-12-17: a sale is gone in about a minute). TG both
+# times. boil-voice-guard.service (watcher.voice_guard).
+voice_guard:
+  enabled: true
+  unit: stt-gw.service
+  max_minutes: 15
+  order_grace_minutes: 3
+
 suspicious_keywords:
   - test
   - beta
