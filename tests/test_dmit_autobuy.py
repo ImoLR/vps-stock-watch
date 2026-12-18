@@ -1,0 +1,179 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from watcher.dmit_autobuy import ExitFault, ProbeGroup, cart_total, complete_ids, round_gap
+from watcher.fac_trigger import take_triggers
+from watcher.providers.dmit import DmitProvider
+
+CFG = {
+    "probe_exits": [
+        {"name": "A", "proxy": "socks5://127.0.0.1:1110"},
+        {"name": "B", "proxy": "socks5://127.0.0.1:1111"},
+        {"name": "C", "proxy": "socks5://127.0.0.1:1112"},
+    ],
+    "probe_standby": [{"name": "S", "proxy": "socks5://127.0.0.1:1113"}],
+    "probe_round_seconds": [80, 95],
+    "probe_exit_gap_seconds": [270, 360],
+    "probe_exit_retry_seconds": 600,
+    "probe_exit_block_seconds": 3600,
+    "probe_tunnel_alert_seconds": 600,
+}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def group(rng=None):
+    clock = Clock()
+    told = []
+    probes = ProbeGroup(dict(CFG), told.append, clock=clock, rng=rng or (lambda low, high: low))
+    probes.tunnel_open = lambda item: True
+    return probes, clock, told
+
+
+def run(probes, clock, seconds, fail=()):
+    """Advance second by second; returns (time, exit name) of each probe."""
+    seen = []
+    end = clock.now + seconds
+    while clock.now < end:
+        probes.check_tunnels()
+        item = probes.pick()
+        if item is not None:
+            probes.used(item)
+            seen.append((clock.now, item.name))
+            if item.name in fail:
+                probes.failed(item, ExitFault("timeout"))
+            else:
+                probes.ok(item)
+        clock.now += 1
+    return seen
+
+
+class HelpersTest(unittest.TestCase):
+    def test_cart_total_prefers_the_cart_sum(self):
+        text = "小計\n$36.90 USD\nTotals\n$36.90 USD 年繳\n購物車金額合計:\n$36.90 USD\nCheckout"
+        self.assertEqual(cart_total(text), 36.9)
+        self.assertEqual(cart_total("Totals $73.80 USD 二年繳 購物車金額合計: $73.80 USD"), 73.8)
+        self.assertIsNone(cart_total("您的購物車目前為空"))
+        english = "Subtotal $36.90 USD Totals $36.90 USD Annually Apply Promo Code TOTAL DUE TODAY: $36.90 USD Checkout"
+        self.assertEqual(cart_total(english), 36.9)
+
+    def test_complete_page_ids(self):
+        page = '<p>您的訂單編號是： <strong>1234567890</strong></p><a href="viewinvoice.php?id=98765">付款</a>'
+        self.assertEqual(complete_ids(page), ("1234567890", "98765"))
+        self.assertEqual(complete_ids("<p>nothing</p>"), (None, None))
+
+    def test_round_gap_inside_its_span(self):
+        for _ in range(200):
+            self.assertTrue(90 <= round_gap([90, 120]) <= 120)
+
+    def test_real_order_page_price(self):
+        page = """<div class="product-title">TYO.AS3.T1.WEE</div><select id="inputBillingcycle">
+        <option value="annually" selected>$36.90 USD 年繳</option>
+        <option value="biennially">$73.80 USD 二年繳</option></select>"""
+        in_stock, name, plans = DmitProvider.parse_order_page(page, "https://www.dmit.io/cart.php?a=confproduct&i=0")
+        self.assertTrue(in_stock)
+        self.assertEqual(name, "TYO.AS3.T1.WEE")
+        self.assertEqual(plans["annually"], "$36.90 USD")
+
+
+class ProbeGroupTest(unittest.TestCase):
+    def test_three_exits_take_turns_each_ip_within_its_gap(self):
+        probes, clock, told = group(rng=__import__("random").uniform)
+        seen = run(probes, clock, 6 * 3600)
+        names = [name for _, name in seen]
+        self.assertEqual(set(names), {"A", "B", "C"})  # the standby never polls
+        rounds = [b - a for (a, _), (b, _) in zip(seen, seen[1:])]
+        self.assertTrue(all(80 <= gap <= 240 for gap in rounds), (min(rounds), max(rounds)))
+        self.assertLess(sorted(rounds)[len(rounds) // 2], 120)  # mostly ~100 s
+        for name in "ABC":
+            times = [at for at, who in seen if who == name]
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            self.assertTrue(all(270 <= gap <= 400 for gap in gaps), (name, min(gaps), max(gaps)))
+            self.assertLess(sum(gap > 361 for gap in gaps), len(gaps) * 0.05)
+        self.assertEqual(told, [])
+
+    def test_failed_exit_is_told_once_and_standby_steps_in(self):
+        probes, clock, told = group()
+        seen = run(probes, clock, 3 * 3600, fail={"B"})
+        self.assertEqual(len([text for text in told if "「B」出问题" in text]), 1)  # retries fail silently
+        self.assertIn("S", [name for _, name in seen])
+        b_times = [at for at, name in seen if name == "B"]
+        self.assertTrue(all(later - earlier >= 600 for earlier, later in zip(b_times, b_times[1:])))
+
+    def test_recovery_is_told(self):
+        probes, clock, told = group()
+        run(probes, clock, 400, fail={"A"})
+        run(probes, clock, 1200)
+        self.assertTrue(any("「A」恢复了" in text for text in told))
+
+    def test_block_benches_for_an_hour(self):
+        probes, clock, told = group()
+        item = probes.pick()
+        probes.used(item)
+        probes.failed(item, ExitFault("403", blocked=True))
+        self.assertEqual(item.down_until, clock.now + 3600)
+        self.assertIn("60 分钟后再试", told[-1])
+
+    def test_closed_tunnel_skipped_and_told_after_ten_minutes(self):
+        probes, clock, told = group()
+        probes.tunnel_open = lambda item: item.name != "A"
+        seen = run(probes, clock, 700)
+        self.assertNotIn("A", [name for _, name in seen])
+        self.assertTrue(any("「A」隧道断了" in text for text in told))
+        probes.tunnel_open = lambda item: True
+        probes.check_tunnels()
+        self.assertTrue(any("「A」隧道恢复了" in text for text in told))
+
+    def test_all_down_told_once(self):
+        probes, clock, told = group()
+        probes.tunnel_open = lambda item: False
+        run(probes, clock, 1300)
+        self.assertEqual(len([text for text in told if "全部不通" in text and "🚨" in text]), 1)
+
+
+class TriggerTest(unittest.TestCase):
+    def test_monitor_wakes_the_buyer_on_autobuy_pid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            provider = DmitProvider({
+                "name": "dmit", "type": "dmit", "autobuy_trigger_dir": folder,
+                "watch_pids": [
+                    {"pid": 228, "name": "TYO.T1.WEE", "keywords": ["tyo+wee"], "autobuy": True},
+                    {"pid": 197, "name": "HKG.T1.WEE", "keywords": ["hkg+wee"]},
+                ],
+            })
+            page = ('<div class="product-title">%s</div><select id="inputBillingcycle">'
+                    '<option value="annually">$36.90 USD 年繳</option></select>')
+            conf = "https://www.dmit.io/cart.php?a=confproduct&i=0"
+            provider._browser_pages = mock.Mock(return_value=[
+                (conf, page % "TYO.AS3.T1.WEE"), (conf, page % "HKG.AS3.T1.WEE")])
+            provider.fetch_products()
+            triggers = take_triggers(folder)
+            self.assertEqual([t["urls"] for t in triggers], [["https://www.dmit.io/cart.php?a=add&pid=228"]])
+
+    def test_tg_post_label_wakes_the_buyer(self):
+        from watcher.fac_tg_watch import vendor_channel
+        from watcher.providers.tgchannel import keyword_labels
+
+        vendor = vendor_channel({
+            "name": "DMIT", "ids": [1],
+            "keywords": {"T1.WEE": ["t1.wee"], "TYO T1.WEE": ["tyo+wee", "东京+wee"]},
+            "autobuy_trigger_dir": "data/autobuy/dmit_triggers", "autobuy_labels": ["TYO T1.WEE"],
+            "autobuy_url": "https://www.dmit.io/cart.php?a=add&pid=228",
+        }, {"_path": "/x/config.yaml"})
+        self.assertEqual(vendor["autobuy_dir"], str(Path("/x/data/autobuy/dmit_triggers")))
+        tyo = keyword_labels("东京 T1.WEE 补货", [], vendor["keywords"])
+        lax = keyword_labels("LAX T1.WEE restock", [], vendor["keywords"])
+        self.assertTrue(set(tyo) & set(vendor["autobuy_labels"]))
+        self.assertFalse(set(lax) & set(vendor["autobuy_labels"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

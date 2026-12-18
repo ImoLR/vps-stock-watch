@@ -1,0 +1,977 @@
+"""DMIT (dmit.io) auto-buyer with its own probe group (user, 2026-12-18).
+
+Target: TYO.AS3.T1.WEE, PID 228, the public regular plan ($36.90 a year),
+annual cycle only, today's total at or under ``max_total``. DMIT lets an
+order stay unpaid, so the buyer only places the order (no balance needed);
+Telegram gets the invoice link and the user pays by hand. One order, then
+the buyer pauses itself (marker file; resume from Telegram /autobuy).
+
+Probe group (like BOIL's, user 2026-12-18): three exits take turns opening
+the order page logged out, one page per round, in turn. Each IP waits a
+random 4.5-6 min after its probe (the user's rule) and rounds stay at least
+80-95 s (random) apart, so the three stay staggered: a probe every ~100 s. dmit.io keeps the whole
+site behind Cloudflare, so every probe is a plain Chromium (started
+directly, driven over CDP, headed under xvfb) with its own profile per exit,
+which keeps the exit's clearance.
+The probe tunnels' key only reaches www.dmit.io / dmit.io and Cloudflare's
+challenge host; every other request is dropped here. A failed exit is
+benched (timeout: 10 min, block page: 60 min) and the standby takes its
+turn; Telegram hears about each failure and recovery. DMIT itself blocks
+some ranges outright with a "403 Access Restricted" page (BestVM HK 年付 /
+TW / JP B on 2026-12-18): such an exit counts as blocked.
+
+The buyer side signs in once in a while (through the buy line, 马年 HiNet
+socks :1081) and orders in Camoufox (user, 2026-12-18: the "new browser",
+as BOIL accounts C/D; one fixed Windows / zh-TW / Taipei identity in
+data/dmit_fox_profile.fox.json); ``order_browser: chromium`` falls back to a
+plain Chromium over CDP (profile data/dmit_profile). It is
+also woken by triggers: the 30-min dmit monitor seeing PID 228 in stock,
+or a DMIT channel post naming T1.WEE (fac_tg_watch). The product is public,
+so a sighting is ordered at once (docs/autobuy-lessons.md section 1).
+
+Order flow (WHMCS, checked 2026-12-18 on the public HKG twin, PID 197):
+cart.php?a=add&pid=N -> confproduct (cycle select hidden behind buttons,
+annual is the default; SSH key method "paste" + our public key, OS default
+Debian 13) -> "繼續" -> cart.php?a=view -> cart.php?a=checkout (Turnstile,
+accept ToS, payment method left at its default) -> "完成訂購". A
+``--dry-run`` stops at the checkout and submits it WITHOUT the ToS box
+ticked: WHMCS refuses and creates no order; the cart is emptied after.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import logging
+import os
+import random
+import re
+import signal
+import socket
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit
+
+from .autobuy_status import Control, Heartbeat, Switch, ready_text
+from .config import load_config, telegram_credentials
+from .fac_autobuy import ChromeSession, _read_env, chrome_executable, parse_money
+from .fac_trigger import take_triggers
+from .fox import TurnstileClicker
+from .providers.base import ParseError
+from .providers.dmit import DmitProvider, keyword_hit
+from .telegram import TelegramClient, TelegramError
+
+
+LOG = logging.getLogger("dmit_autobuy")
+NAME = "dmit"
+STATUS_DIR = "data/autobuy"
+TRIGGER_DIR = "data/autobuy/dmit_triggers"
+DEFAULTS: Dict[str, Any] = {
+    "base_url": "https://www.dmit.io/",
+    "pid": 228,
+    "product_label": "TYO.T1.WEE",
+    # The order page's product name must hit one ("a+b" = both parts).
+    "name_keywords": ["tyo+wee"],
+    "cycle": "annually",
+    "max_total": 40.0,
+    "account_file": "data/dmit_account.env",
+    "ssh_key_file": "data/dmit_vm_ed25519.pub",
+    "hostname": "",
+    # "camoufox" (user, 2026-12-18) or "chromium" (plain Chromium over CDP).
+    "order_browser": "camoufox",
+    "fox_profile_dir": "data/dmit_fox_profile",
+    "fox_identity_file": "data/dmit_fox_profile.fox.json",
+    "fox_os": "windows",
+    "fox_locale": "zh-TW",
+    "fox_timezone": "Asia/Taipei",
+    "fox_humanize_seconds": 0.7,
+    "profile_dir": "data/dmit_profile",
+    "cdp_port": 9298,
+    # The probes' Chromium; set when the venv's Playwright has another build
+    # (.venv-fox: Playwright 1.62, Chromium installed for 1.60).
+    "chrome_executable": "",
+    "proxy": "socks5://127.0.0.1:1081",
+    "marker_file": "data/dmit_autobuy_done.json",
+    "trigger_dir": TRIGGER_DIR,
+    "login_check_hours": 6,
+    "page_spacing_seconds": 1,
+    "challenge_seconds": 45,
+    # Checkout may hang: TG after checkout_alert_seconds, invoice list after checkout_wait_seconds.
+    "checkout_alert_seconds": 20,
+    "checkout_wait_seconds": 90,
+    # A trigger (monitor / TG post) re-checks the page every arm_poll_seconds for arm_minutes.
+    "arm_minutes": 5,
+    "arm_poll_seconds": 30,
+    # Never two order attempts closer than this (a probe seeing stock again, a trigger).
+    "attempt_gap_seconds": 60,
+    # -- probe group --
+    "probe_exits": [],
+    "probe_standby": [],
+    # Each IP's own wait after its probe, and the least time between two rounds.
+    "probe_round_seconds": [80, 95],
+    "probe_exit_gap_seconds": [270, 360],
+    "probe_exit_retry_seconds": 600,
+    "probe_exit_block_seconds": 3600,
+    "probe_tunnel_alert_seconds": 600,
+    "probe_profile_dir": "data/dmit_probe",
+    "probe_cdp_port": 9299,
+    "probe_hosts": ["www.dmit.io", "dmit.io", "challenges.cloudflare.com"],
+    "debug_dir": "data/debug/dmit_autobuy",
+}
+INVOICE_ID = re.compile(r"viewinvoice\.php\?id=(\d+)")
+ORDER_NUMBER = re.compile(r"(?:訂單編號|订单编号|Order Number)\D{0,20}(\d{5,})", re.I)
+TOS_ERROR = re.compile(r"服務條款|服务条款|terms of service", re.I)
+
+
+# --------------------------------------------------------------------------
+# Pure helpers (unit tested)
+
+def cart_total(text: str) -> Optional[float]:
+    """The cart total of a cart/checkout page text: "購物車金額合計: $36.90 USD"
+    in Chinese, "TOTAL DUE TODAY: $36.90 USD" in English (Camoufox gets English)."""
+    for label in (r"購物車金額合計|购物车金额合计", r"Total Due Today|今日應付|今日应付"):
+        match = re.search(r"(?:%s)\s*:?\s*(\$[\d,]+(?:\.\d+)?)" % label, text, re.I)
+        if match:
+            return parse_money(match.group(1))
+    return None
+
+
+def complete_ids(page_html: str) -> Tuple[Optional[str], Optional[str]]:
+    """(order number, invoice id) shown on the order-complete page."""
+    text = re.sub(r"<[^>]+>", " ", page_html)
+    order = ORDER_NUMBER.search(text)
+    invoice = INVOICE_ID.search(page_html)
+    return (order.group(1) if order else None, invoice.group(1) if invoice else None)
+
+
+def round_gap(span: Any, rng: Callable[[float, float], float] = random.uniform) -> float:
+    low, high = (float(value) for value in span)
+    return rng(low, high)
+
+
+class ExitFault(RuntimeError):
+    def __init__(self, reason: str, blocked: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.blocked = blocked
+
+
+class ProbeExit:
+    def __init__(self, item: Dict[str, Any], role: str):
+        self.name = str(item["name"])
+        self.proxy = str(item["proxy"])
+        parts = urlsplit(self.proxy)
+        self.address = (parts.hostname or "127.0.0.1", parts.port or 1080)
+        self.slug = re.sub(r"[^a-z0-9]+", "-", self.name.lower()).strip("-") or str(self.address[1])
+        self.role = role
+        self.last_used = float("-inf")
+        self.gap = 0.0  # this IP's own wait after its last probe (drawn each time)
+        self.down_until = float("-inf")
+        self.down = False
+        self.tunnel_down_since: Optional[float] = None
+        self.tunnel_told = False
+
+    def __repr__(self) -> str:
+        return "ProbeExit(%s)" % self.name
+
+
+class ProbeGroup:
+    """Exits taking turns; picks who probes next and keeps the TG notices."""
+
+    def __init__(self, cfg: Dict[str, Any], tell: Callable[[str], None],
+                 clock: Callable[[], float] = time.monotonic,
+                 rng: Callable[[float, float], float] = random.uniform):
+        self.cfg = cfg
+        self.exits = [ProbeExit(item, "probe") for item in cfg.get("probe_exits") or []]
+        self.standby = [ProbeExit(item, "standby") for item in cfg.get("probe_standby") or []]
+        self.tell = tell
+        self.clock = clock
+        self.rng = rng
+        self.tunnel_open: Callable[[ProbeExit], bool] = self._port_listening
+        self.turn = 0
+        self.next_round = clock()
+        self.all_down_told = False
+
+    # -- who is next ---------------------------------------------------------
+    def _usable(self, item: ProbeExit) -> bool:
+        """Tunnel up, and not benched (or its bench time is over: one more try)."""
+        return item.tunnel_down_since is None and (not item.down or self.clock() >= item.down_until)
+
+    def crew(self) -> List[ProbeExit]:
+        """The working probe exits, each failed one replaced by the next working standby."""
+        live = [item for item in self.exits if self._usable(item)]
+        spare = [item for item in self.standby if self._usable(item)]
+        return live + spare[: len(self.exits) - len(live)]
+
+    def plan(self) -> str:
+        crew = self.crew()
+        spare = [item for item in self.standby if self._usable(item) and item not in crew]
+        if len(crew) >= 2:
+            return "现在由%s轮流查，每个 IP 每 4.5–6 分钟一次。后备还剩 %d 台。" % (
+                "".join("「%s」" % item.name for item in crew), len(spare))
+        if crew:
+            return "暂时只剩「%s」，它每 4.5–6 分钟查一次。" % crew[0].name
+        return "探寻节点全部不通，TYO.T1.WEE 暂时查不到，只能靠 30 分钟监控和 DMIT 的 TG 频道。"
+
+    def due_in(self) -> float:
+        return max(0.0, self.next_round - self.clock())
+
+    def pick(self) -> Optional[ProbeExit]:
+        """The exit for the round that is due now (None: nobody may probe yet)."""
+        now = self.clock()
+        if now < self.next_round:
+            return None
+        crew = self.crew()
+        if not crew:
+            return None
+        for offset in range(len(crew)):
+            item = crew[(self.turn + offset) % len(crew)]
+            if now - item.last_used >= item.gap:
+                self.turn = (self.turn + offset + 1) % len(crew)
+                return item
+        # Everyone probed too recently (fewer exits than usual): wait for the first.
+        self.next_round = min(item.last_used + item.gap for item in crew)
+        return None
+
+    def used(self, item: ProbeExit) -> None:
+        now = self.clock()
+        item.last_used = now
+        item.gap = round_gap(self.cfg["probe_exit_gap_seconds"], self.rng)
+        self.next_round = now + round_gap(self.cfg["probe_round_seconds"], self.rng)
+
+    # -- health --------------------------------------------------------------
+    @staticmethod
+    def _port_listening(item: ProbeExit) -> bool:
+        try:
+            with socket.create_connection(item.address, timeout=1.0):
+                return True
+        except OSError:
+            return False
+
+    def check_tunnels(self) -> None:
+        if self.all_down_told and self.crew():
+            self.all_down_told = False
+        """A closed local tunnel port is skipped (no DMIT request); TG after
+        ``probe_tunnel_alert_seconds`` down, and again once it is back."""
+        now = self.clock()
+        after = float(self.cfg["probe_tunnel_alert_seconds"])
+        for item in self.exits + self.standby:
+            if self.tunnel_open(item):
+                if item.tunnel_down_since is not None:
+                    item.tunnel_down_since = None
+                    if item.tunnel_told:
+                        item.tunnel_told = False
+                        self.tell("✅ <b>DMIT 探寻节点「%s」隧道恢复了</b>\n%s" % (item.name, self.plan()))
+                continue
+            if item.tunnel_down_since is None:
+                LOG.warning("tunnel of probe exit %s is not listening", item.name)
+                item.tunnel_down_since = now
+            elif not item.tunnel_told and now - item.tunnel_down_since >= after:
+                item.tunnel_told = True
+                self.tell("⚠️ <b>DMIT 探寻节点「%s」隧道断了 %d 分钟</b>\n先跳过它。%s"
+                          % (item.name, round((now - item.tunnel_down_since) / 60), self.plan()))
+        self._all_down_notice()
+
+    def failed(self, item: ProbeExit, fault: ExitFault) -> None:
+        LOG.warning("probe exit %s failed: %s", item.name, fault.reason)
+        pause = float(self.cfg["probe_exit_block_seconds" if fault.blocked else "probe_exit_retry_seconds"])
+        item.down_until = self.clock() + pause
+        if not item.down:  # a failed retry is not told again
+            item.down = True
+            self.tell("⚠️ <b>DMIT 探寻节点「%s」出问题</b>\n%s，%d 分钟后再试。\n%s"
+                      % (item.name, html.escape(fault.reason), round(pause / 60), self.plan()))
+        self._all_down_notice()
+
+    def ok(self, item: ProbeExit) -> None:
+        if item.down:
+            item.down = False
+            item.down_until = float("-inf")
+            self.tell("✅ <b>DMIT 探寻节点「%s」恢复了</b>，回到正常轮班。" % item.name)
+
+    def _all_down_notice(self) -> None:
+        if self.exits and not self.crew() and not self.all_down_told:
+            self.all_down_told = True
+            self.tell("🚨 <b>DMIT 探寻组全部不通</b>\n%s" % self.plan())
+
+
+# --------------------------------------------------------------------------
+# The buyer
+
+class OrderResult:
+    BOUGHT = "bought"
+    WAIT = "wait"      # sold out (again) / not orderable now
+    DROP = "drop"      # wrong product or over the price cap
+    FAILED = "failed"  # something broke; TG already has the link
+
+
+class BlockedError(RuntimeError):
+    pass
+
+
+class DmitAutoBuyer:
+    def __init__(self, config: Dict[str, Any], args: argparse.Namespace):
+        cfg = dict(DEFAULTS)
+        cfg.update(config.get("dmit_autobuy") or {})
+        self.cfg = cfg
+        self.args = args
+        self.base_url = str(cfg["base_url"])
+        self.pid = int(getattr(args, "pid", None) or cfg["pid"])
+        self.keywords = [str(value) for value in (getattr(args, "keywords", None) or cfg["name_keywords"])]
+        self.max_total = float(cfg["max_total"])
+        self.marker_path = Path(str(cfg["marker_file"]))
+        self.trigger_dir = str(cfg["trigger_dir"])
+        account_file = Path(str(cfg["account_file"]))
+        account = _read_env(account_file) if account_file.exists() else {}
+        self.email = account.get("DMIT_EMAIL", "")
+        self.password = account.get("DMIT_PASSWORD", "")
+        key_file = Path(str(cfg["ssh_key_file"]))
+        self.ssh_key = key_file.read_text("utf-8").strip() if key_file.exists() else ""
+        self.executable = getattr(args, "chrome", None) or str(cfg.get("chrome_executable") or "") or chrome_executable()
+        self.fox = str(cfg["order_browser"]).lower() == "camoufox"
+        if self.fox:
+            from .fox import FoxSession
+
+            self.chrome: Any = FoxSession(
+                str(cfg["fox_profile_dir"]), str(cfg["fox_identity_file"]), str(cfg.get("proxy") or ""),
+                str(cfg["fox_os"]), str(cfg["fox_locale"]), str(cfg["fox_timezone"]),
+                float(cfg["fox_humanize_seconds"] or 0),
+            )
+        else:
+            extra = ["--proxy-server=%s" % cfg["proxy"]] if cfg.get("proxy") else []
+            self.chrome = ChromeSession(self.executable, str(cfg["profile_dir"]), int(cfg["cdp_port"]), extra)
+        self.telegram: Optional[TelegramClient] = None
+        credentials = telegram_credentials()
+        if credentials["token"] and credentials["chat_id"] and not getattr(args, "no_notify", False):
+            self.telegram = TelegramClient(credentials["token"], credentials["chat_id"])
+        self.parser = DmitProvider({
+            "name": "dmit", "type": "dmit", "timeout_seconds": cfg["challenge_seconds"],
+            "debug_dir": cfg["debug_dir"],
+        })
+        self.probes = ProbeGroup(cfg, self.notify)
+        self.armed_until = float("-inf")
+        self.next_armed_check = float("-inf")
+        self.last_attempt = float("-inf")
+        self.last_page_at = float("-inf")
+        self.last_login_check = float("-inf")
+        self.login_ok: Optional[bool] = None
+        self.known_invoice: Optional[int] = None
+        self.last_probe_text = "还没查过"
+        self._retried_cart = False
+        self.failures = 0
+        self.drop_until = float("-inf")
+        self.stopping = False
+        self.heartbeat = Heartbeat(
+            STATUS_DIR, NAME, "DMIT %s" % cfg["product_label"],
+            "PID %d 年付，总价 ≤ $%g；下单不付款，TG 发账单链接" % (self.pid, self.max_total), 105.0,
+        )
+        self.switch = Switch(Control(STATUS_DIR, NAME), self.marker_path, self.beat)
+
+    @property
+    def add_url(self) -> str:
+        return urljoin(self.base_url, "cart.php?a=add&pid=%d" % self.pid)
+
+    # -- plumbing ----------------------------------------------------------
+    def beat(self, **values: Any) -> None:
+        if not (getattr(self.args, "dry_run", False) or getattr(self.args, "check_login", False)
+                or getattr(self.args, "probe_once", False)):
+            self.heartbeat.update(**values)
+
+    def notify(self, text: str) -> None:
+        LOG.info("notify: %s", text.replace("\n", " | "))
+        if self.telegram is None:
+            return
+        try:
+            self.telegram.send(text)
+        except TelegramError:
+            LOG.exception("Telegram notification failed")
+
+    @property
+    def page(self):
+        return self.chrome.page
+
+    def goto(self, url: str) -> int:
+        """Load one page on the buy line and wait out Cloudflare's check."""
+        wait = float(self.cfg["page_spacing_seconds"]) - (time.monotonic() - self.last_page_at)
+        if wait > 0:
+            time.sleep(wait)
+        self.last_page_at = time.monotonic()
+        response = self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        status = response.status if response is not None else 0
+        if not self.wait_challenge(float(self.cfg["challenge_seconds"])):
+            LOG.warning("Cloudflare still checking %s, reloading once", url)
+            self.page.reload(wait_until="domcontentloaded", timeout=60000)
+            if not self.wait_challenge(float(self.cfg["challenge_seconds"])):
+                self.save_debug("buy-challenge")
+                raise BlockedError("Cloudflare check not passed for %s (one reload)" % url)
+        time.sleep(1)
+        content = self.page.content().lower()
+        if "access restricted" in content or "why have i been blocked" in content:
+            self.save_debug("buy-blocked")
+            raise BlockedError("DMIT blocked the buy line (%s) for %s" % (status, url))
+        return status
+
+    def wait_challenge(self, seconds: float, page: Any = None) -> bool:
+        """Wait for Cloudflare's check page to go; its box is clicked if it stops."""
+        page = page or self.page
+        # Camoufox moves the mouse like a person by itself; Chromium is glided there.
+        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=page is not self.page or not self.fox)
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                if not re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I):
+                    return True
+                clicker.maybe(page)
+            except Exception:
+                pass  # navigating between the check and the page
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+    def save_debug(self, label: str) -> None:
+        folder = Path(str(self.cfg["debug_dir"]))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = folder / ("%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), label))
+            stem.with_suffix(".html").write_text(self.page.content(), encoding="utf-8")
+            self.page.screenshot(path=str(stem.with_suffix(".png")), full_page=True, timeout=8000)
+            files = sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime)
+            for old in files[:-40]:
+                old.unlink()
+        except Exception:
+            LOG.debug("could not save the debug page", exc_info=True)
+
+    def body_text(self) -> str:
+        return self.page.inner_text("body")
+
+    # -- login -------------------------------------------------------------
+    def logged_in(self) -> bool:
+        return bool(self.email) and self.email.lower() in self.body_text().lower()
+
+    def check_login(self) -> bool:
+        """Open the client area; sign in if needed. Also notes the newest invoice."""
+        self.goto(urljoin(self.base_url, "clientarea.php"))
+        if not self.logged_in():
+            if not (self.email and self.password):
+                LOG.error("no DMIT login in %s", self.cfg["account_file"])
+                return False
+            if not self.page.locator('input[name="password"]').count():
+                self.save_debug("login-form-missing")
+                return False
+            LOG.info("signing in to DMIT as %s", self.email)
+            self.page.fill('input[name="username"]', self.email)
+            self.page.fill('input[name="password"]', self.password)
+            remember = self.page.locator('input[name="rememberme"]')
+            if remember.count() and not remember.first.is_checked():
+                remember.first.check(force=True)
+            time.sleep(1)
+            self.page.locator("#login").first.click()
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            time.sleep(3)
+            self.wait_challenge(30)
+            if "incorrect=true" in self.page.url or not self.logged_in():
+                self.save_debug("login-failed")
+                LOG.error("DMIT login failed (%s)", self.page.url)
+                return False
+            LOG.info("DMIT login ok")
+        self.known_invoice = self.newest_invoice()
+        return True
+
+    def newest_invoice(self) -> Optional[int]:
+        self.goto(urljoin(self.base_url, "clientarea.php?action=invoices"))
+        ids = [int(value) for value in INVOICE_ID.findall(self.page.content())]
+        ids += [int(value) for value in re.findall(r"invoiceid=(\d+)", self.page.content())]
+        return max(ids) if ids else 0
+
+    # -- ordering ----------------------------------------------------------
+    def order(self, why: str, dry_run: bool = False) -> str:
+        """One order attempt through the buy line. The browser is started and
+        stopped by the caller."""
+        self.last_attempt = time.monotonic()
+        started = time.monotonic()
+        self.beat(state="ordering", detail="有货（%s），正在下单" % why)
+        if not self.logged_in_now():
+            return self.order_failed("登录失败")
+        self.goto(self.add_url)
+        page_html = self.wait_order_page(self.page)
+        try:
+            in_stock, name, plans = self.parser.parse_order_page(page_html, self.page.url)
+        except ParseError:
+            self.save_debug("order-page")
+            return self.order_failed("下单页认不出来（已存 debug）")
+        if not in_stock:
+            LOG.info("PID %d is sold out on the order page", self.pid)
+            return OrderResult.WAIT
+        if not name or not keyword_hit(name, self.keywords):
+            self.notify("⚠️ <b>DMIT PID %d 卖的是「%s」</b>，不是目标 %s，不下单。\n%s"
+                        % (self.pid, html.escape(str(name)), html.escape(str(self.cfg["product_label"])), self.add_url))
+            return OrderResult.DROP
+        cycle = str(self.cfg["cycle"])
+        price = parse_money(plans.get(cycle))
+        if price is None or price > self.max_total:
+            self.notify("⚠️ <b>DMIT %s 年付价格 %s</b>，超过上限 $%g 或没有年付，不下单。\n%s"
+                        % (html.escape(name), html.escape(str(plans.get(cycle))), self.max_total, self.add_url))
+            return OrderResult.DROP
+        self.page.evaluate(
+            """(cycle) => { const s = document.querySelector('#inputBillingcycle');
+                if (s && s.value !== cycle) { s.value = cycle; s.dispatchEvent(new Event('change', {bubbles: true})); } }""",
+            cycle,
+        )
+        if self.cfg.get("hostname") and self.page.locator("#inputHostname").count():
+            self.page.fill("#inputHostname", str(self.cfg["hostname"]))
+        if self.ssh_key:
+            box = self.page.locator("#dmitSshKey")
+            if box.count():
+                if not box.is_visible():
+                    self.page.locator('.dmit-key-method[data-method="paste"]').first.click()
+                    time.sleep(0.5)
+                box.fill(self.ssh_key)
+        time.sleep(1)
+        self.page.locator("#btnCompleteProductConfig").click()
+        try:
+            self.page.wait_for_url(re.compile(r"a=view|a=checkout"), timeout=30000)
+        except Exception:
+            self.save_debug("after-config")
+            return self.order_failed("配置页点「繼續」后没进购物车")
+        total = self.wait_total()
+        if total is None or total > self.max_total:
+            # Leftovers in the cart (an earlier run) push the total up: empty, retry once.
+            LOG.warning("cart total %s over the cap; emptying the cart", total)
+            self.goto(urljoin(self.base_url, "cart.php?a=empty"))
+            if getattr(self, "_retried_cart", False):
+                self._retried_cart = False
+                return self.order_failed("购物车总价 %s 超过上限" % total)
+            self._retried_cart = True
+            return self.order(why, dry_run)
+        self._retried_cart = False
+        self.goto(urljoin(self.base_url, "cart.php?a=checkout"))
+        if not self.logged_in():
+            LOG.warning("logged out at checkout; signing in again")
+            self.login_ok = self.check_login()
+            self.last_login_check = time.monotonic()
+            if not self.login_ok:
+                return self.order_failed("结账时发现没登录，自动登录也失败")
+            self.goto(urljoin(self.base_url, "cart.php?a=checkout"))
+        try:
+            self.page.locator("#btnCompleteOrder").wait_for(state="visible", timeout=20000)
+        except Exception:
+            self.save_debug("checkout-page")
+            return self.order_failed("结账页没出现「完成訂購」按钮")
+        checkout_total = cart_total(self.body_text())
+        if checkout_total is not None and checkout_total > self.max_total:
+            return self.order_failed("结账页总价 $%g 超过上限" % checkout_total)
+        if not self.wait_turnstile():
+            LOG.warning("checkout Turnstile gave no token; submitting anyway")
+        tos = self.page.locator("#accepttos")
+        if tos.count() and not dry_run and not tos.first.is_checked():
+            tos.first.check(force=True)
+        known = self.known_invoice
+        LOG.info("submitting the DMIT checkout (%s, %.1f s since the trigger)%s",
+                 name, time.monotonic() - started, " WITHOUT ToS (dry run)" if dry_run else "")
+        self.page.locator("#btnCompleteOrder").click()
+        return self.after_submit(name, price, known, dry_run)
+
+    def wait_total(self, seconds: float = 15.0) -> Optional[float]:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                total = cart_total(self.body_text())
+            except Exception:
+                total = None
+            if total is not None or time.monotonic() >= deadline:
+                return total
+            time.sleep(0.5)
+
+    def logged_in_now(self) -> bool:
+        """Trust a login check from the last login_check_hours (saves ~5 s on
+        an order); a lost login still shows at checkout and is fixed there."""
+        if self.login_ok and time.monotonic() - self.last_login_check < float(self.cfg["login_check_hours"]) * 3600:
+            return True
+        self.login_ok = self.check_login()
+        self.last_login_check = time.monotonic()
+        return bool(self.login_ok)
+
+    def wait_turnstile(self, seconds: int = 40) -> bool:
+        for waited in range(seconds):
+            token = self.page.evaluate('() => (document.querySelector("[name=cf-turnstile-response]") || {}).value')
+            if token is None or token:
+                return True
+            if waited in (6, 20):
+                TurnstileClicker(first=0, every=99, limit=1, move=not self.fox).maybe(self.page)
+            time.sleep(1)
+        return False
+
+    def after_submit(self, name: str, price: float, known: Optional[int], dry_run: bool) -> str:
+        alert = float(self.cfg["checkout_alert_seconds"])
+        limit = float(self.cfg["checkout_wait_seconds"])
+        started = time.monotonic()
+        told = False
+        while time.monotonic() - started < limit:
+            url = self.page.url
+            if "a=complete" in url or "viewinvoice" in url:
+                break
+            if "dmit.io" not in (urlsplit(url).hostname or "dmit.io"):
+                # Sent on to the payment gateway: the order exists; find its invoice.
+                LOG.info("checkout went on to %s", urlsplit(url).hostname)
+                newest = self.newest_invoice()
+                if dry_run:
+                    self.notify("🚨 <b>DMIT 演练意外建了单</b>（账单 %s），请上去取消。" % newest)
+                    return OrderResult.BOUGHT
+                return self.record_order(name, price, None, str(newest) if newest else None, "结账后跳到了付款网关")
+            if "a=checkout" in url or "a=view" in url:
+                try:
+                    errors = self.page.locator(".alert-danger, .checkout-error-feedback").filter(visible=True).all_inner_texts()
+                except Exception:
+                    errors = []
+                text = " ".join(item.strip() for item in errors if item.strip())
+                if text:
+                    if dry_run and TOS_ERROR.search(text):
+                        LOG.info("dry run: WHMCS refused without the ToS box: %s", text[:200])
+                        print("DRY RUN OK: checkout refused without ToS:", text[:200])
+                        return OrderResult.WAIT
+                    self.save_debug("checkout-error")
+                    return self.order_failed("结账页报错：%s" % text[:300])
+            if not told and time.monotonic() - started >= alert and not dry_run:
+                told = True
+                self.notify("⏳ <b>DMIT 结账 %d 秒没反应</b>\n可以手动上去看：先看账单页有没有新账单，有就付那张，别再下一单。\n"
+                            "https://www.dmit.io/clientarea.php?action=invoices" % alert)
+            time.sleep(1)
+        else:
+            if dry_run:
+                print("DRY RUN: no answer from checkout")
+                self.save_debug("dry-run-no-answer")
+                return OrderResult.FAILED
+            newest = self.newest_invoice()
+            if newest and known is not None and newest > known:
+                return self.record_order(name, price, None, str(newest), "账单页找到新账单（结账页没回）")
+            self.save_debug("checkout-hang")
+            return self.order_failed("结账 %d 秒没反应，账单页也没有新账单" % limit)
+        time.sleep(2)
+        order_no, invoice = complete_ids(self.page.content())
+        if dry_run:
+            # Should never get here: without the ToS box WHMCS must refuse.
+            self.notify("🚨 <b>DMIT 演练意外建了单</b>（订单 %s / 账单 %s），请上去取消。" % (order_no, invoice))
+            return OrderResult.BOUGHT
+        return self.record_order(name, price, order_no, invoice, "")
+
+    def record_order(self, name: str, price: float, order_no: Optional[str], invoice: Optional[str], note: str) -> str:
+        invoice_url = urljoin(self.base_url, "viewinvoice.php?id=%s" % invoice) if invoice else \
+            urljoin(self.base_url, "clientarea.php?action=invoices")
+        data = {
+            "product": name, "pid": self.pid, "plan": self.cfg["cycle"], "price": price,
+            "order": order_no, "invoice": invoice, "invoice_url": invoice_url, "note": note,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.marker_path.parent.mkdir(parents=True, exist_ok=True)
+        self.marker_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        self.notify(
+            "✅ <b>DMIT 下单成功：%s 年付 $%.2f</b>\n订单 %s，账单 %s（<b>未付款</b>）%s\n"
+            "付款：%s\nDMIT 没付的单过一阵可能被自动取消，请尽快付款。抢购程序已自动停止。"
+            % (html.escape(name), price, order_no or "?", invoice or "?",
+               "\n" + html.escape(note) if note else "", invoice_url)
+        )
+        return OrderResult.BOUGHT
+
+    def order_failed(self, why: str) -> str:
+        LOG.warning("order failed: %s", why)
+        self.notify("❌ <b>DMIT %s 下单失败</b>：%s\n手动下单：%s"
+                    % (html.escape(str(self.cfg["product_label"])), html.escape(why), self.add_url))
+        return OrderResult.FAILED
+
+    def attempt(self, why: str) -> str:
+        now = time.monotonic()
+        if now - self.last_attempt < float(self.cfg["attempt_gap_seconds"]) or now < self.drop_until:
+            LOG.info("order attempt skipped (%s): too soon after the last one, or the plan did not match", why)
+            return OrderResult.WAIT
+        try:
+            self.chrome.start()
+            result = self.order(why)
+        except BlockedError as exc:
+            result = self.order_failed("下单线被挡：%s" % exc)
+        except Exception as exc:
+            LOG.exception("order attempt crashed")
+            try:
+                self.save_debug("order-crash")
+            except Exception:
+                pass
+            result = self.order_failed("程序出错：%s" % str(exc).splitlines()[0][:200])
+        finally:
+            self.chrome.stop()
+        if result == OrderResult.BOUGHT:
+            self.switch.bought(self.marker_result())
+            self.armed_until = float("-inf")
+        elif result == OrderResult.DROP:
+            self.drop_until = time.monotonic() + 3600  # told once; not again for an hour
+        self.failures = self.failures + 1 if result == OrderResult.FAILED else 0
+        if self.failures >= 3:
+            self.failures = 0
+            self.switch.control.set(True, "连续 3 次下单失败，自动停止")
+            self.notify("⏹ <b>DMIT 抢购连续 3 次下单失败，已自动停止</b>\n看过日志后在 /autobuy 里恢复。")
+        return result
+
+    # -- probe group -------------------------------------------------------
+    def probe(self, item: ProbeExit) -> Tuple[bool, Optional[str]]:
+        """Open the order page logged out through ``item``: (in stock, name).
+
+        A plain Chromium started directly (like the buy line), one profile per
+        exit: it keeps the exit's clearance and is let through at once on the
+        next visit. A Playwright-launched Chromium was challenged on every
+        visit (27 s each, 2026-12-18) even with the clearance kept."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        allowed = {str(host) for host in self.cfg["probe_hosts"]}
+        timeout = float(self.cfg["challenge_seconds"])
+        started = time.monotonic()
+        chrome = ChromeSession(
+            self.executable, str(Path(str(self.cfg["probe_profile_dir"])) / item.slug),
+            int(self.cfg["probe_cdp_port"]), ["--proxy-server=%s" % item.proxy],
+        )
+        try:
+            chrome.start()
+            page = chrome.page
+            page.route("**/*", lambda route: route.continue_()
+                       if urlsplit(route.request.url).hostname in allowed
+                       and route.request.resource_type not in ("image", "media", "font")
+                       else route.abort())
+            had_clearance = any(c["name"] == "cf_clearance" for c in page.context.cookies(self.base_url))
+            launched = time.monotonic()
+            page.goto(self.add_url, wait_until="domcontentloaded", timeout=timeout * 1000)
+            loaded = time.monotonic()
+            challenged = bool(re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I))
+            passed = self.wait_challenge(timeout, page)
+            timing = "browser %.1f s, page %.1f s, %s%s" % (
+                launched - started, loaded - launched,
+                "challenge %.1f s" % (time.monotonic() - loaded) if challenged else "no challenge",
+                "" if had_clearance else ", no clearance kept")
+            if not passed:
+                page.reload(wait_until="domcontentloaded", timeout=timeout * 1000)
+                passed = self.wait_challenge(timeout, page)
+            # With a kept clearance the page comes straight away, but its
+            # body can still be loading: wait for a stock signal (15 s).
+            text = self.wait_order_page(page)
+            if not passed:
+                self.parser._save_debug("probe-%s-challenge" % item.slug, text, page)
+                raise ExitFault("Cloudflare 验证 %d 秒没过（刷新过一次）" % (time.monotonic() - started), blocked=True)
+            lowered = text.lower()
+            if "access restricted" in lowered or "why have i been blocked" in lowered:
+                self.parser._save_debug("probe-%s-blocked" % item.slug, text, page)
+                raise ExitFault("DMIT 返回封锁页（403 Access Restricted）", blocked=True)
+            try:
+                in_stock, name, _plans = self.parser.parse_order_page(text, page.url)
+            except ParseError:
+                self.parser._save_debug("probe-%s-odd" % item.slug, text, page)
+                raise ExitFault("页面认不出来（已存 debug）")
+        except PlaywrightError as exc:
+            raise ExitFault("浏览器出错：%s" % str(exc).splitlines()[0][:160])
+        except RuntimeError as exc:  # Chromium did not start
+            raise ExitFault("浏览器没启动：%s" % str(exc)[:160])
+        finally:
+            chrome.stop()
+        LOG.info("probe %s: PID %d %s (%s) in %.1f s (%s)", item.name, self.pid,
+                 "IN STOCK" if in_stock else "sold out", name, time.monotonic() - started, timing)
+        return in_stock, name
+
+    @staticmethod
+    def wait_order_page(page: Any, seconds: float = 15.0) -> str:
+        """The order page's HTML once it shows a stock signal (or a block page)."""
+        deadline = time.monotonic() + seconds
+        text = ""
+        while True:
+            try:
+                text = page.content()
+            except Exception:
+                text = ""
+            lowered = text.lower()
+            if ("product-title" in text or "out of stock" in lowered
+                    or "orders for it have been suspended" in lowered or "access restricted" in lowered):
+                time.sleep(0.5)  # the billing options right below the title
+                try:
+                    return page.content()
+                except Exception:
+                    return text
+            if time.monotonic() >= deadline:
+                return text
+            time.sleep(0.5)
+
+    def probe_round(self) -> Optional[bool]:
+        """One probe if one is due: True = in stock (target product)."""
+        self.probes.check_tunnels()
+        item = self.probes.pick()
+        if item is None:
+            return None
+        self.probes.used(item)
+        try:
+            in_stock, name = self.probe(item)
+        except ExitFault as fault:
+            self.probes.failed(item, fault)
+            return None
+        self.probes.ok(item)
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if in_stock and name and not keyword_hit(name, self.keywords):
+            self.last_probe_text = "%s「%s」：PID %d 卖的不是目标（%s）" % (stamp, item.name, self.pid, name)
+            return False
+        self.last_probe_text = "%s「%s」：%s" % (stamp, item.name, "有货" if in_stock else "缺货")
+        if in_stock:
+            self.notify("🟢 <b>DMIT %s 有货！</b>（探寻节点「%s」看到）马上下单…\n%s"
+                        % (html.escape(str(name)), html.escape(item.name), self.add_url))
+        return in_stock
+
+    # -- main loop -----------------------------------------------------------
+    def idle_detail(self) -> str:
+        login = {True: "登录 ✓", False: "登录 ✗", None: "登录未查"}[self.login_ok]
+        return "探寻组：%s；上次 %s；下次约 %d 秒后。%s" % (
+            "、".join(item.name for item in self.probes.crew()) or "全部不通",
+            self.last_probe_text, self.probes.due_in(), login)
+
+    def login_due(self) -> bool:
+        return time.monotonic() - self.last_login_check >= float(self.cfg["login_check_hours"]) * 3600
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
+        self.switch.startup(self.marker_result())
+        startup_told = False
+        try:
+            while not self.stopping:
+                if self.switch.hold():
+                    take_triggers(self.trigger_dir)  # a paused buyer ignores sightings
+                    self.armed_until = float("-inf")
+                    if not startup_told:
+                        startup_told = True
+                        self.notify(ready_text("DMIT", "已启动", [], "已暂停：%s" % (
+                            self.switch.control.read().get("reason") or "在 Telegram 手动停止")))
+                    continue
+                if self.switch.rearm():
+                    LOG.info("resumed after a purchase; old marker archived")
+                now = time.monotonic()
+                for trigger in take_triggers(self.trigger_dir):
+                    LOG.info("trigger from %s: %s", trigger.get("source"), str(trigger.get("text"))[:120])
+                    self.armed_until = now + float(self.cfg["arm_minutes"]) * 60
+                    self.next_armed_check = now
+                if self.login_due():
+                    self.last_login_check = now
+                    try:
+                        self.chrome.start()
+                        self.login_ok = self.check_login()
+                    except Exception:
+                        LOG.exception("login check failed")
+                        self.login_ok = None
+                    finally:
+                        self.chrome.stop()
+                    if not startup_told:
+                        startup_told = True
+                        self.notify(ready_text("DMIT", "已启动", [("登录", self.login_ok)], self.idle_detail()))
+                    elif self.login_ok is False:
+                        self.notify("⚠️ <b>DMIT 抢购：登录失效且自动登录失败</b>\n请检查账号密码（data/dmit_account.env）。")
+                    continue
+                if now < self.armed_until and now >= self.next_armed_check:
+                    self.next_armed_check = now + float(self.cfg["arm_poll_seconds"])
+                    if self.attempt("TG/监控提醒") == OrderResult.BOUGHT:
+                        continue
+                elif self.probe_round():
+                    if self.attempt("探寻组看到有货") == OrderResult.WAIT and time.monotonic() >= self.drop_until:
+                        self.notify("😶 DMIT %s：探寻看到有货，但下单时已经没货了（或刚试过）。继续探寻。"
+                                    % html.escape(str(self.cfg["product_label"])))
+                    continue
+                self.beat(state="watching", detail=self.idle_detail())
+                time.sleep(1)
+        finally:
+            self.chrome.stop()
+            self.beat(state="stopped", detail="进程已退出")
+        return 0
+
+    def marker_result(self) -> str:
+        try:
+            data = json.loads(self.marker_path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return ""
+        return "%s %s 订单 %s 账单 %s（未付款）" % (data.get("product"), data.get("plan"), data.get("order"), data.get("invoice"))
+
+    def _on_signal(self, signum, frame) -> None:  # noqa: ANN001
+        self.stopping = True
+
+    # -- one-off commands --------------------------------------------------
+    def run_check_login(self) -> int:
+        try:
+            self.chrome.start()
+            ok = self.check_login()
+            print("logged in" if ok else "NOT logged in", "newest invoice:", self.known_invoice)
+            return 0 if ok else 1
+        finally:
+            self.chrome.stop()
+
+    def run_dry_run(self) -> int:
+        """Walk the order to the checkout and submit it without the ToS box
+        (no order), then empty the cart. Use a PUBLIC in-stock product."""
+        try:
+            self.chrome.start()
+            result = self.order("演练", dry_run=True)
+            print("result:", result)
+            return 0 if result == OrderResult.WAIT else 1
+        finally:
+            try:
+                time.sleep(3)
+                self.goto(urljoin(self.base_url, "cart.php?a=empty"))
+                print("cart emptied:", "目前為空" in self.body_text() or "empty" in self.body_text().lower())
+            finally:
+                self.chrome.stop()
+
+    def run_probe_once(self, names: List[str]) -> int:
+        items = [item for item in self.probes.exits + self.probes.standby if not names or item.name in names]
+        bad = 0
+        for index, item in enumerate(items):
+            if index:
+                time.sleep(8)
+            try:
+                in_stock, name = self.probe(item)
+                print("PROBE %-16s ok: %s %s" % (item.name, name, "IN STOCK" if in_stock else "sold out"))
+            except ExitFault as fault:
+                bad += 1
+                print("PROBE %-16s FAILED: %s" % (item.name, fault.reason))
+        return 1 if bad else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--chrome", help="Chromium executable (default: Playwright's)")
+    parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument("--check-login", action="store_true", help="check/renew the login once and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="walk --pid to checkout, submit WITHOUT ToS (no order), empty the cart, exit")
+    parser.add_argument("--pid", type=int, help="with --dry-run: a PUBLIC in-stock PID (e.g. 197)")
+    parser.add_argument("--keywords", nargs="+", help="with --dry-run: name keywords for --pid (e.g. hkg+wee)")
+    parser.add_argument("--probe-once", nargs="*", metavar="EXIT",
+                        help="probe the target once through each (or the named) exit, 8 s apart, and exit")
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    config = load_config(args.config)
+    one_off = args.check_login or args.dry_run or args.probe_once is not None
+    if not one_off and not (config.get("dmit_autobuy") or {}).get("enabled"):
+        LOG.info("dmit_autobuy is disabled in the config")
+        return 0
+    if not os.environ.get("DISPLAY"):
+        LOG.error("no DISPLAY: run under xvfb-run (dmit.io's Cloudflare blocks headless Chromium)")
+        return 2
+    if args.dry_run and not args.pid:
+        raise SystemExit("--dry-run needs --pid of a public in-stock product (never the target)")
+    buyer = DmitAutoBuyer(config, args)
+    if args.check_login:
+        return buyer.run_check_login()
+    if args.dry_run:
+        return buyer.run_dry_run()
+    if args.probe_once is not None:
+        return buyer.run_probe_once(args.probe_once)
+    return buyer.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

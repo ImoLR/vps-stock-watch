@@ -264,6 +264,12 @@ def vendor_channel(item: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, An
         },
         "hosts": [str(host) for host in item.get("resolve_hosts") or []],
         "watched": watched,
+        # A post naming one of ``autobuy_labels`` wakes that vendor's buyer
+        # (DMIT T1.WEE, user 2026-12-18): a trigger for ``autobuy_url``.
+        "autobuy_dir": (str(Path(str(config.get("_path") or "config.yaml")).parent / str(item["autobuy_trigger_dir"]))
+                        if item.get("autobuy_trigger_dir") else None),
+        "autobuy_labels": [str(label) for label in item.get("autobuy_labels") or []],
+        "autobuy_url": str(item.get("autobuy_url") or ""),
     }
 
 
@@ -673,6 +679,8 @@ class FacTelegramWatch:
             else "https://t.me/c/%s/%s" % (str(chat_id)[4:], message.id)
         )
         LOG.info("vendor post %s/%s: %s", chat_id, message.id, labels)
+        if vendor["autobuy_dir"] and set(labels) & set(vendor["autobuy_labels"]):
+            post_trigger(vendor["autobuy_dir"], "tg-vendor", [vendor["autobuy_url"]] if vendor["autobuy_url"] else links, text)
         await self.notify(
             format_channel_post(
                 "%s · %s" % (vendor["name"], getattr(chat, "title", None) or chat_id),

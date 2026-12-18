@@ -102,6 +102,15 @@ README 的“抢购程序：重新开抢与踩过的坑”一节。
    新出口上线后用 `curl -x socks5h://127.0.0.1:端口 https://cloud.boil.network/cdn-cgi/trace` 确认 `ip=` 是 IPv4。
    网卡上只有内网 IPv4（10.x / 192.168.x）不代表是共享 NAT：外面能直接 SSH 进这个公网 IP，就是一对一映射的独立 IPv4。
 
+**DMIT（dmit.io，WHMCS，2026-12-18）**：整站挂 Cloudflare 托管验证，结账页另有 Turnstile（要点一下框）。
+用 Playwright 直接启动的 Chromium，即使留着 `cf_clearance`，每次打开都要重新验证（约 27 秒）；换成单独启动、只走 CDP 的
+普通 Chromium（FAC 的做法），同一个 profile 第二次打开 3 秒就过，偶尔再验证一次也只要 5–10 秒。探寻节点也一样用普通 Chromium，
+每个出口一个 profile。DMIT 自己有一张封锁名单（页面标题「403 Access Restricted | DMIT.io」，不是 Cloudflare 的验证页）：
+BestVM HK 年付、BestVM TW（JP B 更早）的 IPv4 和 IPv6 都被拦；AWS HK 走 IPv6 时会卡在「Verifying…」转圈。
+DMIT 允许订单先不付款，所以抢购程序只建单，账单链接发 TG（`watcher/dmit_autobuy.py`）；下单用 Camoufox（用户 12-18），
+它拿到的是英文页面（「TOTAL DUE TODAY」「You must accept our Terms of Service」），解析中英文都要认；
+演练用公开有货的同款（HKG T1.WEE，PID 197）`--dry-run`：不勾条款提交，WHMCS 回「您必須同意我們的服務條款」，不建单。
+
 **还没验证过的风险**：活动中途商家调高验证等级（BOIL 在 2026-11-27 黑五当天加过一次验证），旧通行证可能不认。程序会先重新认证一次，还不行就停 60 分钟，并把链接发给用户手动买。
 
 ## 4b. 夜间暂停（`quiet_hours`）

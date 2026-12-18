@@ -145,6 +145,12 @@ fac_tg_watch:
         东京 TINY: ["tyo+tiny", tyoprotiny]
         Malibu: [malibu]
         T1.WEE: [t1.wee, "t1 wee", wee.tyo, wee.lax, tyot1wee, laxt1wee]
+        TYO T1.WEE: ["tyo+wee", "东京+wee", "東京+wee", "日本+wee", tyot1wee]
+      # A post naming TYO T1.WEE wakes the DMIT buyer (user, 2026-12-18): it
+      # re-checks PID 228 logged in every 30 s for 5 min.
+      autobuy_trigger_dir: data/autobuy/dmit_triggers
+      autobuy_labels: [TYO T1.WEE]
+      autobuy_url: https://www.dmit.io/cart.php?a=add&pid=228
     # Not watched (user, 2026-11-10): @DMITstock -1001785967044 ("DMIT交易/拼车/
     # 补货") is mostly members' buy/sell posts, and its posts reach this
     # account empty (likely on purpose). A trading channel can be added back
@@ -183,6 +189,48 @@ fac_autobuy:
   # within 48 h signs in afresh (new 30 days; old cookies kept if it fails).
   # First one: 2026-12-07 09:05 (remember-me from 11-08 ends 12-08 22:43).
   relogin_before_hours: 48
+
+# DMIT auto-buyer + probe group (watcher.dmit_autobuy, deploy/dmit-autobuy.service;
+# user, 2026-12-18). Target TYO.AS3.T1.WEE (PID 228, public regular plan,
+# $36.90/yr): annual only, total <= max_total. DMIT keeps an unpaid order,
+# so the buyer only places it (no balance) and TG sends the invoice link;
+# one order, then it pauses itself. Login + orders go through the buy line
+# 马年 HiNet (dmit-egress :1081, the DMIT monitor's exit too), in Camoufox
+# (data/dmit_fox_profile, login in data/dmit_account.env, never in git);
+# the new VPS gets the key data/dmit_vm_ed25519.pub (Debian 13 default).
+# Probe group (no login): BestVM HK 标准 / DataWave HK2 / DataWave TW take turns;
+# each IP waits a random 4.5-6 min after its probe (user), rounds at least
+# 80-95 s apart so they stay staggered (~100 s between probes); AWS HK
+# stands in for a failed one. Tunnels deploy/dmit-probe-*.service, key
+# id_ed25519_dmit_probe limited to www.dmit.io / dmit.io /
+# challenges.cloudflare.com :443. DMIT's own "403 Access Restricted" blocks
+# BestVM HK 年付, BestVM TW (and JP B): never use those here (checked 12-18).
+# Also woken by the dmit monitor (PID 228 in stock) and DMIT TG posts.
+dmit_autobuy:
+  enabled: true
+  pid: 228
+  product_label: TYO.T1.WEE
+  name_keywords: ["tyo+wee"]
+  cycle: annually
+  max_total: 40
+  proxy: socks5://127.0.0.1:1081
+  # Orders in Camoufox (user, 2026-12-18: "the new browser", as BOIL C/D),
+  # one fixed Windows / zh-TW / Taipei identity; the probes stay plain
+  # Chromium (the 1.60 build: the service runs in .venv-fox, Playwright 1.62).
+  order_browser: camoufox
+  fox_humanize_seconds: 0.7
+  chrome_executable: /root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers/chromium-1223/chrome-linux64/chrome
+  login_check_hours: 6
+  # 12-18 test: AWS HK (leaves over IPv6) hung at Cloudflare's "Verifying..."
+  # once in two tries; the other three passed every time -> AWS is standby.
+  probe_exits:
+    - {name: BestVM HK 标准, proxy: "socks5://127.0.0.1:1111"}
+    - {name: DataWave HK2, proxy: "socks5://127.0.0.1:1112"}
+    - {name: DataWave TW, proxy: "socks5://127.0.0.1:1113"}
+  probe_standby:
+    - {name: AWS HK, proxy: "socks5://127.0.0.1:1110"}
+  probe_round_seconds: [80, 95]
+  probe_exit_gap_seconds: [270, 360]
 
 # BOILCLOUD auto-buyer (watcher.boil_autobuy, deploy/boil-autobuy.service;
 # user, 2026-11-11). Plain HTTP (WHMCS, no captcha), no browser. Woken by the
@@ -432,6 +480,7 @@ providers:
     max_backoff_seconds: 3600
     pid_spacing_seconds: 5
     notify_sold_out: false
+    autobuy_trigger_dir: data/autobuy/dmit_triggers
     # DMIT blocks Chromium's headless signature on the currently tested host.
     # Run the watcher under xvfb-run so Playwright can use headed mode.
     browser_headless: false
@@ -453,7 +502,8 @@ providers:
       - {pid: 186, name: LAX.Pro.MALIBU, region: Los Angeles, keywords: [malibu]}
       # Regular T1.WEE plan ($36.90/yr), TYO + LAX only (user, 2026-11-15; HK
       # 197 not wanted): restocks, sold-outs and price changes all alert.
-      - {pid: 228, name: TYO.T1.WEE, region: Tokyo, keywords: ["tyo+wee"], notify_changes: true}
+      # 228 in stock also wakes the DMIT buyer (autobuy, user 2026-12-18).
+      - {pid: 228, name: TYO.T1.WEE, region: Tokyo, keywords: ["tyo+wee"], notify_changes: true, autobuy: true}
       - {pid: 270, name: LAX.T1.WEE, region: Los Angeles, keywords: ["lax+wee"], notify_changes: true}
 
   # Off since 2026-11-10 (user): @dmitnews is now pushed through

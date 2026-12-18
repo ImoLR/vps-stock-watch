@@ -1,0 +1,13 @@
+[Unit]
+Description=SOCKS exit for the DMIT probe group (dmit_autobuy): SSH -D to DataWave HK2 103.97.175.50, key limited to www.dmit.io / dmit.io / challenges.cloudflare.com :443
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1112 -i /root/.ssh/id_ed25519_dmit_probe -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@103.97.175.50
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

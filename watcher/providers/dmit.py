@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, Tag
 
+from ..fac_trigger import post_trigger
 from ..models import Change, ChangeType, Product
 from .base import BaseProvider, FetchError, ParseError, is_challenge_page
 
@@ -81,6 +82,11 @@ class DmitProvider(BaseProvider):
                 )
         if unread == len(specs):
             raise ParseError("no DMIT order page had a recognized stock signal")
+        # A watched PID with ``autobuy: true`` seen in stock wakes the DMIT
+        # buyer (user, 2026-12-18: TYO T1.WEE 228); it re-checks logged in.
+        for spec, product in zip(specs, products):
+            if spec.get("autobuy") and product.available:
+                post_trigger(self.config.get("autobuy_trigger_dir"), "dmit", [product.url], product.name)
         return products
 
     def fill_snapshot(self, products: List[Product], previous_state: Dict[str, Any]) -> List[Product]:
