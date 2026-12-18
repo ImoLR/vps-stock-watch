@@ -84,6 +84,42 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(plans["annually"], "$36.90 USD")
 
 
+class WaitOrderPageTest(unittest.TestCase):
+    class Page:
+        def __init__(self, reads):
+            self.reads = list(reads)
+
+        def content(self):
+            item = self.reads.pop(0) if len(self.reads) > 1 else self.reads[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    def wait(self, reads, seconds=2.0):
+        from watcher.dmit_autobuy import DmitAutoBuyer
+
+        with mock.patch("watcher.dmit_autobuy.time.sleep"):
+            return DmitAutoBuyer.wait_order_page(self.Page(reads), seconds)
+
+    def probe_read(self, reads, seconds=0.05):
+        from watcher.dmit_autobuy import DmitAutoBuyer
+
+        with mock.patch("watcher.dmit_autobuy.time.sleep"):
+            return DmitAutoBuyer.read_probe_page(self.Page(reads), seconds)
+
+    def test_navigating_keeps_the_last_read(self):
+        text = self.wait([RuntimeError("navigating"), "<div>Out of Stock</div>"])
+        self.assertIn("Out of Stock", text)
+
+    def test_probe_sees_the_check_page_by_its_html(self):
+        # The title can look done while the check is still up (12-18 20:11).
+        text, checking = self.probe_read(["<title>www.dmit.io</title><script>window._cf_chl_opt={}</script>"])
+        self.assertTrue(checking)
+        text, checking = self.probe_read(["", RuntimeError("navigating"), "<h1>Out of Stock</h1>"])
+        self.assertFalse(checking)
+        self.assertIn("Out of Stock", text)
+
+
 class ProbeGroupTest(unittest.TestCase):
     def test_three_exits_take_turns_each_ip_within_its_gap(self):
         probes, clock, told = group(rng=__import__("random").uniform)

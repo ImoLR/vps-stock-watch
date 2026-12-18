@@ -123,6 +123,7 @@ DEFAULTS: Dict[str, Any] = {
 INVOICE_ID = re.compile(r"viewinvoice\.php\?id=(\d+)")
 ORDER_NUMBER = re.compile(r"(?:訂單編號|订单编号|Order Number)\D{0,20}(\d{5,})", re.I)
 TOS_ERROR = re.compile(r"服務條款|服务条款|terms of service", re.I)
+CHECK_PAGE = re.compile(r"<title>\s*(just a moment|请稍候|請稍候)", re.I)
 
 
 # --------------------------------------------------------------------------
@@ -742,18 +743,15 @@ class DmitAutoBuyer:
             page.goto(self.add_url, wait_until="domcontentloaded", timeout=timeout * 1000)
             loaded = time.monotonic()
             challenged = bool(re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I))
-            passed = self.wait_challenge(timeout, page)
+            text, checking = self.read_probe_page(page, timeout)
             timing = "browser %.1f s, page %.1f s, %s%s" % (
                 launched - started, loaded - launched,
                 "challenge %.1f s" % (time.monotonic() - loaded) if challenged else "no challenge",
                 "" if had_clearance else ", no clearance kept")
-            if not passed:
+            if checking:
                 page.reload(wait_until="domcontentloaded", timeout=timeout * 1000)
-                passed = self.wait_challenge(timeout, page)
-            # With a kept clearance the page comes straight away, but its
-            # body can still be loading: wait for a stock signal (15 s).
-            text = self.wait_order_page(page)
-            if not passed:
+                text, checking = self.read_probe_page(page, timeout)
+            if checking:
                 self.parser._save_debug("probe-%s-challenge" % item.slug, text, page)
                 raise ExitFault("Cloudflare 验证 %d 秒没过（刷新过一次）" % (time.monotonic() - started), blocked=True)
             lowered = text.lower()
@@ -765,6 +763,8 @@ class DmitAutoBuyer:
             except ParseError:
                 self.parser._save_debug("probe-%s-odd" % item.slug, text, page)
                 raise ExitFault("页面认不出来（已存 debug）")
+        except ExitFault:
+            raise
         except PlaywrightError as exc:
             raise ExitFault("浏览器出错：%s" % str(exc).splitlines()[0][:160])
         except RuntimeError as exc:  # Chromium did not start
@@ -776,7 +776,13 @@ class DmitAutoBuyer:
         return in_stock, name
 
     @staticmethod
-    def wait_order_page(page: Any, seconds: float = 15.0) -> str:
+    def order_page_seen(text: str) -> bool:
+        lowered = text.lower()
+        return ("product-title" in text or "out of stock" in lowered
+                or "orders for it have been suspended" in lowered or "access restricted" in lowered)
+
+    @classmethod
+    def wait_order_page(cls, page: Any, seconds: float = 15.0) -> str:
         """The order page's HTML once it shows a stock signal (or a block page)."""
         deadline = time.monotonic() + seconds
         text = ""
@@ -784,10 +790,8 @@ class DmitAutoBuyer:
             try:
                 text = page.content()
             except Exception:
-                text = ""
-            lowered = text.lower()
-            if ("product-title" in text or "out of stock" in lowered
-                    or "orders for it have been suspended" in lowered or "access restricted" in lowered):
+                pass  # navigating: keep the last read
+            if cls.order_page_seen(text):
                 time.sleep(0.5)  # the billing options right below the title
                 try:
                     return page.content()
@@ -795,6 +799,35 @@ class DmitAutoBuyer:
                     return text
             if time.monotonic() >= deadline:
                 return text
+            time.sleep(0.5)
+
+    @classmethod
+    def read_probe_page(cls, page: Any, seconds: float) -> Tuple[str, bool]:
+        """(HTML, still on Cloudflare's check) once the order page shows a stock
+        signal or ``seconds`` are up; the check's box is clicked while it stays.
+
+        Judged by the HTML, not the title: the title can look done while the
+        check is still up (12-18 20:11 HK "Verify you are human", 20:19 DE
+        blank check page), and a page still moving on reads blank (20:05)."""
+        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=True)
+        deadline = time.monotonic() + seconds
+        text = ""
+        while True:
+            try:
+                text = page.content()
+            except Exception:
+                pass  # navigating: keep the last read
+            if cls.order_page_seen(text):
+                time.sleep(0.5)  # the billing options right below the title
+                try:
+                    return page.content(), False
+                except Exception:
+                    return text, False
+            checking = "_cf_chl_opt" in text or bool(CHECK_PAGE.search(text[:3000]))
+            if checking:
+                clicker.maybe(page)
+            if time.monotonic() >= deadline:
+                return text, checking
             time.sleep(0.5)
 
     def probe_round(self) -> Optional[bool]:

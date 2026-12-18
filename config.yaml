@@ -227,8 +227,12 @@ dmit_autobuy:
     - {name: BestVM HK 标准, proxy: "socks5://127.0.0.1:1111"}
     - {name: DataWave HK2, proxy: "socks5://127.0.0.1:1112"}
     - {name: DataWave TW, proxy: "socks5://127.0.0.1:1113"}
+  # Standby (user, 12-18 evening): AWS HK, then the Akari boxes DMIT lets in.
+  # Only BestVM DE (leaves over IPv6) passed; BestVM HK 年付 / TW / JP B / SG /
+  # US all get DMIT's own 403 page.
   probe_standby:
     - {name: AWS HK, proxy: "socks5://127.0.0.1:1110"}
+    - {name: BestVM DE, proxy: "socks5://127.0.0.1:1116"}
   probe_round_seconds: [80, 95]
   probe_exit_gap_seconds: [270, 360]
 
