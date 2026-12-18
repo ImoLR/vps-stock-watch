@@ -85,7 +85,7 @@ from urllib3.exceptions import NewConnectionError
 
 from .autobuy_status import Control, Heartbeat, Switch, ready_text
 from .config import load_config, telegram_credentials
-from .fac_trigger import alert_every, open_alert, take_triggers
+from .fac_trigger import alert_every, alert_start, open_alert, take_triggers
 from .providers.base import is_challenge_page
 from .providers.boilcloud import BoilcloudProvider
 from .quiet_hours import in_quiet_hours, parse_quiet_hours
@@ -269,10 +269,11 @@ DEFAULTS: Dict[str, Any] = {
     # Woken by an alert window only (no link armed yet), dormant accounts
     # wake one after another, not all in the same second (user, 2026-12-15:
     # a warning comes ~3-4 min before the sale): account in slot N waits N
-    # random gaps of wake_gap_seconds (B slot 1: 10-20 s, C slot 2: 20-40 s
-    # ...). An armed link wakes every account at once.
+    # random gaps of wake_gap_seconds, the same gaps for every account in one
+    # window (user 2026-12-18: 5-15 s, was 10-20; B slot 1: 5-15 s, C 5-15 s
+    # after B ...). An armed link wakes every account at once.
     "wake_slot": 0,
-    "wake_gap_seconds": [10, 20],
+    "wake_gap_seconds": [5, 15],
     # The main exit's name in logs and Telegram (``proxy`` is its tunnel).
     "exit_name": "main",
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
@@ -1747,12 +1748,19 @@ class BoilAutoBuyer:
             except Exception:
                 LOG.exception("clearance keeper failed")
 
-    def wake_delay(self) -> float:
-        """How long this account waits before waking on an alert window."""
+    def wake_delay(self, start: Optional[float] = None) -> float:
+        """How long this account waits before waking on an alert window.
+        Every account draws the gaps from the same seed (the window's
+        ``start``, user 2026-12-18), so slot N waits exactly one gap longer
+        than slot N-1: never two accounts in the same second."""
         slot = int(self.cfg["wake_slot"] or 0)
         if not self.cfg["dormant"] or slot <= 0:
             return 0.0
-        return sum(pick_seconds(self.cfg["wake_gap_seconds"]) for _ in range(slot))
+        gap = self.cfg["wake_gap_seconds"]
+        if start is None or not isinstance(gap, (list, tuple)):
+            return sum(pick_seconds(gap) for _ in range(slot))
+        draw = random.Random("boil-wake:%d" % int(start))
+        return sum(draw.uniform(float(gap[0]), float(gap[-1])) for _ in range(slot))
 
     def sale_near(self, near: bool) -> bool:
         """``near`` (a link armed or an alert window open) as this account acts
@@ -1764,7 +1772,8 @@ class BoilAutoBuyer:
         elif not self.near_sale:
             now = time.monotonic()
             if self.wake_at is None:
-                self.wake_at = now + (0.0 if self.armed else self.wake_delay())
+                self.wake_at = now + (0.0 if self.armed else
+                                      self.wake_delay(alert_start(str(self.cfg["alert_file"]))))
                 if self.wake_at > now:
                     LOG.info("a sale may be near: waking in %.0fs (slot %s)", self.wake_at - now, self.cfg["wake_slot"])
             if self.armed or now >= self.wake_at:

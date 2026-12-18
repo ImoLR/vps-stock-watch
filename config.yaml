@@ -298,7 +298,7 @@ boil_autobuy:
       # HK99U renews every 20-26 min. An alert window or an armed link wakes
       # it: renew, log in, buy as usual.
       dormant: true
-      wake_slot: 1  # on an alert window: wakes 10-20 s after it opens (user, 2026-12-15)
+      wake_slot: 1  # on an alert window: wakes 5-15 s after it opens (user, 2026-12-15; 5-15 s since 12-18, was 10-20)
       # No backup (user, 2026-12-15: B uses the 61 IP only; TW-4876 :1093 is
       # gone from the sub). Must stay [] or B would inherit A's 158.
       backup_exits: []
@@ -328,7 +328,7 @@ boil_autobuy:
       proxy: socks5://127.0.0.1:1091
       exit_name: pqstw
       dormant: true
-      wake_slot: 2  # 10-20 s after B
+      wake_slot: 2  # 5-15 s after B (same gaps for every account in one window)
       # PQS over IPv6 as the last resort (user, 2026-12-17; its tunnel key
       # also allows BOIL's and the challenge host's IPv6 addresses since).
       backup_exits:
@@ -355,7 +355,7 @@ boil_autobuy:
       proxy: socks5://127.0.0.1:1082
       exit_name: tcs
       dormant: true
-      wake_slot: 3  # 10-20 s after C
+      wake_slot: 3  # 5-15 s after C
       backup_exits: []
 
 # The voice service (stt-gw, ~2 GB) is stopped while a BOIL sale runs so the
@@ -519,8 +519,10 @@ providers:
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
     autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers]  # accounts A, B, C, D (also the TG relay above)
-    # Probe group (user, 2026-12-07): the page is read every 2.5 min by two
-    # exits taking turns, so each IP polls every 5 min (probe_exit_gap_seconds).
+    # Probe group (user, 2026-12-07): exits take turns, each IP polls every
+    # 5 min (probe_exit_gap_seconds). 2026-12-18 (user): three exits, so the
+    # page is read every 100 s (was two, every 2.5 min); BestVM HK 标准 moved
+    # up from the standby pool.
     # A failed exit (timeout: retried after 10 min; 403 or challenge: 60 min)
     # is replaced by the first working standby, in list order; TG on each
     # failure and recovery. Every round the local tunnel ports are checked (no
@@ -531,12 +533,12 @@ providers:
     # and with every exit down the page is not read (BOIL's TG channel only).
     # Tunnels: deploy/boil-probe-*.service (ssh -D, key limited to
     # cloud.boil.network:443, no code on those hosts).
-    interval_seconds: 150
+    interval_seconds: 100
     probe_exits:
       - {name: AWS HK, proxy: "socks5://127.0.0.1:1086"}
       - {name: BestVM HK 年付, proxy: "socks5://127.0.0.1:1087"}
-    probe_standby:
       - {name: BestVM HK 标准, proxy: "socks5://127.0.0.1:1088"}
+    probe_standby:
       - {name: DataWave HK2, proxy: "socks5://127.0.0.1:1094"}
       - {name: BestVM TW, proxy: "socks5://127.0.0.1:1096"}
       - {name: DataWave TW, proxy: "socks5://127.0.0.1:1095"}
@@ -560,7 +562,7 @@ providers:
     # its IP at 04:00 anyway: no request from 00:05 to 09:05 Taiwan time (the
     # TG relay keeps notifying). Same window as boil_autobuy.
     quiet_hours: "00:05-09:05"
-    feed_every_rounds: 6  # 15 min at 2.5-min rounds
+    feed_every_rounds: 9  # 15 min at 100-s rounds (was 6 at 2.5 min)
     probe_ahead: 2
     feed_start_pid: 528
     currency_id: 1

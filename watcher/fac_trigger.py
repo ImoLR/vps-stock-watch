@@ -159,3 +159,23 @@ def alert_every(path: Optional[str], now: Optional[float] = None) -> Optional[fl
             continue
         best = every if best is None else min(best, every)
     return best
+
+
+def alert_start(path: Optional[str], now: Optional[float] = None) -> Optional[float]:
+    """Start of the earliest window running now (the same for every buyer
+    reading the file), or None outside every window."""
+    if not path:
+        return None
+    try:
+        data = json.loads(Path(path).read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    now = time.time() if now is None else now
+    starts: List[float] = []
+    for item in data.get("windows") or []:
+        try:
+            if float(item["start"]) <= now < float(item["end"]):
+                starts.append(float(item["start"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return min(starts) if starts else None

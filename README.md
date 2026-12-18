@@ -130,12 +130,13 @@ BOIL 的节日款以往都在 TG 频道发链接：隐藏分组 `festive-offer` 
 
 **2026-11-11 起静音**（用户：有抢购程序就够了）：照常运行，只为唤醒抢购程序；`notify_only_events: [sale_category]` 只留活动分类开放/关闭这一条推送（隐藏链接的提前提醒），商品卡的库存、价格、新品等变化都不再推送，由抢购程序自己报告。
 
-1. `boilcloud_sale` Provider 每 150 秒（2026-12-07 起，原来 300 秒）请求一次 `https://cloud.boil.network/store/festive-offer`。
-   - **探寻组**（2026-12-07 起，用户定）：不走抢购线路。`probe_exits` 两个出口（AWS HK :1086、BestVM HK 年付 :1087）
-     轮流各查一轮，所以页面每 2.5 分钟查一次，每个 IP 还是 5 分钟一次（`probe_exit_gap_seconds: 290`）。出口失败
+1. `boilcloud_sale` Provider 每 100 秒（2026-12-18 起；12-07 起是 150 秒，原来 300 秒）请求一次 `https://cloud.boil.network/store/festive-offer`。
+   - **探寻组**（2026-12-07 起，用户定）：不走抢购线路。`probe_exits` 三个出口（AWS HK :1086、BestVM HK 年付 :1087、
+     2026-12-18 起加上 BestVM HK 标准 :1088）轮流各查一轮，所以页面每 100 秒查一次（以前两台、2.5 分钟），每个 IP
+     还是 5 分钟一次（`probe_exit_gap_seconds: 290`）；新 PID 的 feed 改成每 9 轮查一次，仍是约 15 分钟。出口失败
      （超时：10 分钟后再试；403/Cloudflare 验证：60 分钟）就由 `probe_standby` 后备池里按顺序第一台能用的顶上，
      坏了、恢复了都发 TG（消息里写现在谁在轮班、后备还剩几台）。后备池（2026-12-14 起，用户定）= 全部 Akari 机器
-     （BestVM + DataWave），近的在前：BestVM HK 标准 :1088、DataWave HK2 :1094、BestVM TW :1096、DataWave TW :1095、
+     （BestVM + DataWave，12-18 起不含已在轮班的 BestVM HK 标准），近的在前：DataWave HK2 :1094、BestVM TW :1096、DataWave TW :1095、
      BestVM JP B :1097、BestVM SG :1098、BestVM US :1099、BestVM DE :1100。探寻出口走 IPv4 还是 IPv6 都可以
      （只有抢购线路要求 IPv4）。每轮先检查本机各隧道端口（不发 BOIL 请求），没在监听的直接跳过，断满 10 分钟发 TG
      （`probe_tunnel_alert_seconds`），恢复再发一次；ssh 重连的二十几秒不报。只剩一个出口时改成 5 分钟一次（跳过的
@@ -1088,9 +1089,11 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
 - **触发要发给每个账号（用户 2026-12-15 提醒）**：加账号时要把它的 `trigger_dir` 同时加进 TG 中继（`fac_tg_watch` 的 BOIL relay）
   和 `boilcloud_sale` 的 `autobuy_trigger_dir` 列表，然后重启 fac-tg-watch 和 vps-stock-watch；
   测试 `test_every_account_gets_every_trigger_in_the_real_config` 会检查真实 config.yaml，漏了就失败。
-- **错开唤醒（2026-12-15 起，用户）**：只有提醒窗口（还没有开抢链接）时，休眠账号按 `wake_slot` 依次醒：B 在窗口开后 10–20 秒，
-  C 再晚 10–20 秒（第 N 位等 N 段随机 10–20 秒，`wake_gap_seconds`），后面的账号依次往后排。预警到开卖一般只有 3–4 分钟，
-  所以每个只错开十几秒。已经有开抢链接（TG 链接、活动页目标卡）时不等，全部马上醒。A 号不休眠，不受影响。
+- **错开唤醒（2026-12-15 起，用户）**：只有提醒窗口（还没有开抢链接）时，休眠账号按 `wake_slot` 依次醒：B 在窗口开后 5–15 秒，
+  C 再晚 5–15 秒（第 N 位等 N 段随机 5–15 秒，`wake_gap_seconds`；2026-12-18 起，原来 10–20 秒），后面的账号依次往后排。
+  同一个窗口里所有账号用同一串随机间隔（种子 = 窗口开始时间），所以相邻两个号一定隔 5–15 秒、顺序固定（以前各抽各的，
+  6 个号时约 45% 的机会有两个号 3 秒内一起醒）。预警到开卖一般只有 3–5 分钟：6 个号、三台探寻时最坏约 3.7 分钟全部就绪
+  （发现 100 秒 + 最后一个醒 75 秒 + CF 约 45 秒），所以每个只错开几秒到十几秒。已经有开抢链接（TG 链接、活动页目标卡）时不等，全部马上醒。A 号不休眠，不受影响。
 - 两种模式都在打开活动页**之前**清空旧购物车（以前是开了活动页、清完购物车再点卡）。
 - HTTP（A 号）配置页「繼續」之后**马上**打开购物车，不再等 1–2 秒（用户，2026-12-11）：浏览器里这是页面脚本自己跳过去的，
   不是人点的，等一下反而不像浏览器。实测配置提交 → 购物车 0.76 秒（以前 2–2.5 秒）。

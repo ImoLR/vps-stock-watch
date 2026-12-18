@@ -682,6 +682,25 @@ class BuyerTest(unittest.TestCase):
             buyer.presale_signal = lambda: signals.append(time.monotonic())
             delays = [buyer.wake_delay() for _ in range(50)]
             self.assertTrue(all(20 <= d <= 40 for d in delays) and len(set(delays)) > 1)
+            # One window: every account draws the same gaps, so slot 2 wakes
+            # one gap (10-20 s) after slot 1, never in the same second.
+            for start in range(1_800_000_000, 1_800_000_000 + 200 * 37, 37):
+                second = buyer.wake_delay(start)
+                self.assertEqual(buyer.wake_delay(start), second)
+                buyer.cfg.update(wake_slot=1)
+                first = buyer.wake_delay(start)
+                buyer.cfg.update(wake_slot=2)
+                self.assertTrue(10 <= first <= 20 and 10 <= second - first <= 20, (first, second))
+            self.assertNotEqual(buyer.wake_delay(1_800_000_000), buyer.wake_delay(1_800_003_600))
+            alert = Path(tmp) / "alert.json"
+            alert.write_text(json.dumps({"windows": [
+                {"reason": "a", "start": 900.0, "end": 2900.0},
+                {"reason": "b", "start": 500.0, "end": 1500.0},
+                {"reason": "old", "start": 100.0, "end": 400.0}]}), "utf-8")
+            self.assertEqual(ba.alert_start(str(alert), now=1000.0), 500.0)
+            self.assertEqual(ba.alert_start(str(alert), now=2000.0), 900.0)
+            self.assertIsNone(ba.alert_start(str(alert), now=3000.0))
+            self.assertIsNone(ba.alert_start(str(Path(tmp) / "none.json")))
             clock = [1000.0]
             with patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(buyer, "wake_delay", return_value=25.0):
