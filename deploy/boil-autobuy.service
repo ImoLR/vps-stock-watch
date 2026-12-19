@@ -10,15 +10,17 @@ Group=root
 WorkingDirectory=/root/projects/vps-stock-watch/vps-stock-watch
 EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
 Environment=PLAYWRIGHT_BROWSERS_PATH=/root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers
-# Plain HTTP for every page; since 2026-11-27 cart.php sits behind a Cloudflare
-# challenge, so a plain Chromium on a virtual display opens it now and then to
-# renew cf_clearance (watcher.boil_autobuy.refresh_clearance).
-ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x900x24" /root/projects/vps-stock-watch/vps-stock-watch/.venv/bin/python -m watcher.boil_autobuy --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
+# Since 2026-12-19 (user) the main account A buys in Camoufox like C/D
+# (order_mode camoufox, watcher.fox): .venv-fox (camoufox + Playwright 1.62)
+# and the browser build under $XDG_CACHE_HOME/camoufox. Asleep until a sale
+# signal (dormant).
+Environment=XDG_CACHE_HOME=/root/hen-stealth/home/.cache
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1920x1080x24" /root/projects/vps-stock-watch/vps-stock-watch/.venv-fox/bin/python -m watcher.boil_autobuy --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
 Restart=on-failure
 RestartSec=1min
-# Chromium peaks ~700 MB while renewing the clearance (708 MB seen 2026-11-28
-# on an 8 GB host, where swap no longer squeezes it).
-MemoryMax=1200M
+# Camoufox ~700 MB each: the buy browser and the standby browser in a sale,
+# plus now and then a renewal browser for a moment (2026-12-19).
+MemoryMax=2600M
 KillMode=mixed
 TimeoutStopSec=40
 

@@ -211,5 +211,35 @@ class TriggerTest(unittest.TestCase):
         self.assertFalse(set(lax) & set(vendor["autobuy_labels"]))
 
 
+class BoilPauseTest(unittest.TestCase):
+    def test_probes_pause_while_a_boil_sale_may_be_on(self):
+        import json
+        import time
+        from types import SimpleNamespace
+
+        from watcher import dmit_autobuy
+        from watcher.fac_trigger import open_alert
+
+        with tempfile.TemporaryDirectory() as folder:
+            signals = dict(dmit_autobuy.BOIL_SIGNALS, alert_file=str(Path(folder) / "boil_alert.json"),
+                           status_dir=folder)
+            buyer = SimpleNamespace(cfg={"pause_for_boil": True}, boil_paused=False)
+            with mock.patch.object(dmit_autobuy, "BOIL_SIGNALS", signals):
+                busy = lambda: dmit_autobuy.DmitAutoBuyer.boil_busy(buyer)
+                self.assertFalse(busy())
+                open_alert(signals["alert_file"], "announce", 15, 3)  # BOIL's alert window
+                self.assertTrue(busy())
+                self.assertTrue(buyer.boil_paused)
+                Path(signals["alert_file"]).unlink()
+                self.assertFalse(busy())
+                # A link armed in a BOIL buyer (its status file) pauses them too.
+                Path(folder, "boil_b.json").write_text(json.dumps({
+                    "name": "boil_b", "state": "watching", "armed": ["https://cloud.boil.network/store/festive-offer"],
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+08:00")}), "utf-8")
+                self.assertTrue(busy())
+                buyer.cfg["pause_for_boil"] = False
+                self.assertFalse(busy())
+
+
 if __name__ == "__main__":
     unittest.main()

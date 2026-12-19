@@ -279,11 +279,25 @@ DEFAULTS: Dict[str, Any] = {
     # Backup exits for the logged-in (buy) line, in order (user, 2026-11-28),
     # e.g. [{name: datawave-hk2, proxy: "socks5://127.0.0.1:1083"}]. Each has
     # its own clearance (data/boil_clearance_<name>.json), renewed only while
-    # a sale may be near. A challenge mid-buy moves the buy to the next one
-    # with a good clearance and sends the challenged step again: Cloudflare
-    # answered it, BOIL never saw it, so even a checkout is not doubled.
+    # a sale may be near, and its own login (<cookie_file stem>_<name>.json):
+    # BOIL ties the login and the cart to the IP (2026-12-19). A challenge
+    # mid-buy moves the buy to the next one with a good clearance and starts
+    # the order there again from the group page (Cloudflare answered the
+    # challenged step, BOIL never saw it, so nothing is doubled).
     # Refreshes (logged out) always go through ``proxy``.
     "backup_exits": [],
+    # How many exits are kept ready (clearance passed and logged in) while a
+    # sale may be near: the first ones in order that work, so an IPv6 line
+    # steps in only for an IPv4 one that is down, blocked or won't pass
+    # (user, 2026-12-19, main account: 3 = HK99U, 158, 马年). 0 = every exit.
+    "ready_exits": 0,
+    # Browser accounts with more than one ready exit keep a second, standby
+    # browser on the next ready exit, logged in there (user, 2026-12-19): a
+    # challenge in the buy browser leaves it to pass there while the order
+    # goes on at once in the standby; see swap_or_wait. Default profile
+    # <browser_profile>_standby, port buy_browser_port + 1.
+    "standby_browser_profile": "",
+    "standby_browser_port": 0,
     # Renewals run in a background thread (a buy never waits for Chromium
     # unless no exit is left). A failed renewal is tried again after these
     # minutes (one step per failure in a row; TG after clearance_alert_failures)
@@ -364,16 +378,25 @@ class ChallengeError(RuntimeError):
 
 
 class Exit:
-    """One way out to BOIL (an SSH -D tunnel) and its own Cloudflare clearance
-    (cf_clearance is tied to the IP and the user agent)."""
+    """One way out to BOIL (an SSH -D tunnel), its own Cloudflare clearance
+    (cf_clearance is tied to the IP and the user agent) and its own login:
+    BOIL's login session is tied to the IP too (2026-12-19: logged in through
+    HK99U, the same cookies through 158 were logged out, HK99U still in; a
+    second login through 158 kept both), and so is the cart (it lives in that
+    session)."""
 
-    def __init__(self, name: str, proxy: str, path: Path, main: bool = False, family: str = "", via: str = ""):
+    def __init__(self, name: str, proxy: str, path: Path, main: bool = False, family: str = "", via: str = "",
+                 jar_path: Optional[Path] = None):
         self.name = name
         self.proxy = proxy
         self.path = path
         self.main = main
         self.family = family  # the IP family BOIL must see here (default: exit_family)
         self.via = via        # an IPv6 relay: the IPv4 exit whose tunnel it rides on
+        self.jar = requests.cookies.RequestsCookieJar()  # this exit's BOIL session (login, cart)
+        self.jar_path = jar_path
+        self.login_at: Optional[float] = None  # monotonic: logged in here (this sale signal)
+        self.cart_dirty = True                 # its cart may hold something
         self.ua = ""
         self.cookie: Optional[Dict[str, Any]] = None
         self.at = 0.0                     # time.time() of the last renewal
@@ -395,6 +418,21 @@ class Exit:
             self.ua, self.cookie, self.at = str(saved["ua"]), dict(saved["cookie"]), float(saved.get("at") or 0)
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        try:
+            for item in json.loads(jar_path.read_text("utf-8")) if jar_path else []:
+                self.jar.set(item["name"], item["value"], domain=item.get("domain"), path=item.get("path", "/"))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def save_jar(self) -> None:
+        if self.jar_path is None:
+            return
+        items = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in self.jar]
+        self.jar_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.jar_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items), "utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.jar_path)
 
     def age_minutes(self) -> Optional[float]:
         return (time.time() - self.at) / 60 if self.cookie and self.at else None
@@ -988,8 +1026,7 @@ class BoilAutoBuyer:
         self.email = account.get("BOIL_EMAIL", "")
         self.password = account.get("BOIL_PASSWORD", "")
         self.timeout = float(cfg["timeout_seconds"])
-        self.session = self._new_session()
-        self._load_cookies()
+        self.session = self._new_session()  # the logged-in line: its cookies are the buy exit's jar
         # Menu checks run logged out, so a hidden page is never seen logged in.
         self.public_session = self._new_session()
         self.parser = BoilcloudProvider({"name": "boilcloud", "base_url": self.base_url})
@@ -1013,10 +1050,9 @@ class BoilAutoBuyer:
         self.known_invoice: Optional[Tuple[Optional[int], float]] = None
         self.invoice_reader: Optional[threading.Thread] = None
         self.invoice_read_at = float("-inf")
-        self.cart_dirty = True
         self.last_page_at = float("-inf")
         self.last_login_check = float("-inf")
-        self.wake_login, self.wake_login_next = False, float("-inf")  # dormant: log in once woken
+        self.wake_login, self.wake_login_next = False, float("-inf")  # a sale signal: ready exits log in
         self.blocked_until = float("-inf")
         self.direct_until = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
@@ -1024,18 +1060,24 @@ class BoilAutoBuyer:
         self.next_tunnel_check = float("-inf")
         # The exits: refreshes always use the main one, a buy the first good one.
         clearance_path = Path(str(cfg["clearance_file"]))
-        self.main_exit = Exit(str(cfg["exit_name"]), str(cfg.get("proxy") or "").strip(), clearance_path, main=True)
+        self.main_exit = Exit(str(cfg["exit_name"]), str(cfg.get("proxy") or "").strip(), clearance_path, main=True,
+                              jar_path=self.cookie_path)
         self.exits = [self.main_exit] + [
             Exit(str(item["name"]), str(item["proxy"]).strip(),
                  clearance_path.with_name("%s_%s%s" % (clearance_path.stem, item["name"], clearance_path.suffix)),
-                 family=str(item.get("family") or ""), via=str(item.get("via") or ""))
+                 family=str(item.get("family") or ""), via=str(item.get("via") or ""),
+                 jar_path=self.cookie_path.with_name("%s_%s%s" % (self.cookie_path.stem, item["name"],
+                                                                  self.cookie_path.suffix)))
             for item in (cfg["backup_exits"] or []) if self.main_exit.proxy]
         # The configured main exit; after a fail-over it becomes main again
         # once it can be used and no sale is near (see go_home).
         self.home = self.main_exit
         self.exit = self.main_exit
         self._dress(self.public_session, self.main_exit)
+        self.session.cookies = self.main_exit.jar
         self._dress(self.session, self.main_exit)
+        # The order was stopped to go on through another exit: try it again at once.
+        self.retry_now = False
         self.chrome_lock = threading.Lock()
         self.keeper: Optional[threading.Thread] = None
         self.near_sale = False
@@ -1056,6 +1098,16 @@ class BoilAutoBuyer:
         self.buy_chrome: Any = None
         self.buy_chrome_exit: Optional[Exit] = None
         self.buy_thread: Optional[threading.Thread] = None
+        # The second browser (see standby_browser_profile): ready on another
+        # exit, or ``repairing`` = a buy browser left to pass a challenge.
+        self.standby: Any = None
+        self.standby_exit: Optional[Exit] = None
+        self.standby_ok = False
+        self.repairing = False
+        self.repair_clicker: Any = None
+        self.repair_since = 0.0
+        self.repair_reloaded = False
+        self.playwright: Any = None  # shared by the buy and standby browsers (see order_playwright)
         self.stopping = False
         # A one-off test run: a challenge is handled as in a buy.
         self.one_off = bool(getattr(args, "dry_run_url", None) or getattr(args, "tos_probe_url", None)
@@ -1096,24 +1148,50 @@ class BoilAutoBuyer:
                                 domain=str(exit_.cookie.get("domain") or ".cloud.boil.network"),
                                 path=str(exit_.cookie.get("path") or "/"))
 
-    def new_browser(self, profile: str, port: int, exit_: Exit) -> Any:
+    def new_browser(self, profile: str, port: int, exit_: Exit, playwright: Any = None) -> Any:
         """A browser (not started) going out through ``exit_``: Chromium with
         a PAC (only BOIL and Cloudflare's challenge host go through the
         tunnel), or Camoufox through the tunnel; straight from this host while
-        the main tunnel is down (direct_until)."""
+        the main tunnel is down (direct_until). ``playwright``: the one the
+        buy and standby browsers share (one per thread)."""
         proxy = exit_.proxy if exit_.proxy and not (exit_.main and time.monotonic() < self.direct_until) else ""
+        extra = {"playwright": playwright} if playwright is not None else {}
         if self.fox:
             from .fox import FoxSession
 
             return FoxSession(profile, str(self.cfg["fox_identity_file"] or "%s.fox.json" % self.cfg["browser_profile"]),
                               proxy, str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]), str(self.cfg["fox_timezone"]),
-                              float(self.cfg["fox_humanize_seconds"] or 0))
+                              float(self.cfg["fox_humanize_seconds"] or 0), **extra)
         from .fac_autobuy import ChromeSession, chrome_executable
 
         args = []
         if proxy:
             args.append("--proxy-pac-url=" + pac_script([urlparse(self.base_url).hostname, "challenges.cloudflare.com"], proxy))
-        return ChromeSession(chrome_executable(), profile, port, args)
+        return ChromeSession(chrome_executable(), profile, port, args, **extra)
+
+    def order_playwright(self) -> Any:
+        """The Playwright the buy and standby browsers share (accounts with
+        backup exits in a browser mode; Playwright allows one per thread),
+        started on first use; None: each browser starts its own."""
+        if not (self.browser_mode and len(self.exits) > 1):
+            return None
+        if self.playwright is None:
+            from playwright.sync_api import sync_playwright
+
+            self.playwright = sync_playwright().start()
+        return self.playwright
+
+    def browser_slot(self, standby: bool) -> Tuple[str, int]:
+        """A profile and port no running browser uses: after swaps the buy
+        browser may be the one started on the standby's (and the other way)."""
+        buy = (str(self.cfg["buy_browser_profile"] or "%s_buy" % self.cfg["browser_profile"]),
+               int(self.cfg["buy_browser_port"] or int(self.cfg["browser_port"]) + 1))
+        spare = (self.standby_profile(), int(self.cfg["standby_browser_port"] or buy[1] + 1))
+        taken = {str(getattr(c, "profile_dir", "")) for c in (self.buy_chrome, self.standby) if c is not None}
+        for slot in ((spare, buy) if standby else (buy, spare)):
+            if str(Path(slot[0])) not in taken:
+                return slot
+        raise RuntimeError("both browser profiles are in use")
 
     def clicker(self) -> Any:
         """Clicks Cloudflare's box when a challenge stops at it (see
@@ -1200,12 +1278,23 @@ class BoilAutoBuyer:
         threading.Thread(target=run, name="ip-check", daemon=True).start()
 
     def use_exit(self, exit_: Exit) -> None:
-        """The logged-in line goes out through ``exit_`` (same login: BOIL's
-        login is not tied to the IP; it survived AWS -> TCS on 2026-11-27)."""
+        """The logged-in line goes out through ``exit_``, with that exit's own
+        login (BOIL ties it to the IP, 2026-12-19; on 2026-11-27 it still
+        survived AWS -> TCS)."""
         if exit_ is not self.exit:
             LOG.info("buy line: exit %s -> %s", self.exit.name, exit_.name)
         self.exit = exit_
+        self.session.cookies = exit_.jar
         self._dress(self.session, exit_)
+
+    @property
+    def cart_dirty(self) -> bool:
+        """The buy exit's cart may hold something (each login has its own cart)."""
+        return self.exit.cart_dirty
+
+    @cart_dirty.setter
+    def cart_dirty(self, value: bool) -> None:
+        self.exit.cart_dirty = value
 
     def exit_ok(self, exit_: Exit) -> bool:
         """Good to buy through: not challenged since its renewal, clearance
@@ -1220,7 +1309,11 @@ class BoilAutoBuyer:
 
     def pick_exit(self) -> None:
         """A buy starts on the main exit, or on the first good backup while
-        the main one isn't good."""
+        the main one isn't good. A browser account stays on the exit its buy
+        browser is on while that one can buy (no going back and forth)."""
+        if self.browser_mode and self.buy_chrome is not None and self.buy_chrome_exit is self.exit \
+                and self.can_buy_through(self.exit):
+            return
         self.use_exit(next((e for e in self.exits if self.exit_ok(e)), self.main_exit))
 
     def make_main(self, to: Exit) -> None:
@@ -1324,23 +1417,12 @@ class BoilAutoBuyer:
                            "要用时会改走 %s。" % html.escape("、".join(others)) if others
                            else "其他出口也不通：主账号没有可用出口！"))
 
-    def _load_cookies(self) -> None:
-        try:
-            for item in json.loads(self.cookie_path.read_text("utf-8")):
-                self.session.cookies.set(item["name"], item["value"], domain=item.get("domain"), path=item.get("path", "/"))
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
     def _save_cookies(self) -> None:
-        items = [
-            {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-            for c in self.session.cookies
-        ]
-        self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.cookie_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(items), "utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.cookie_path)
+        """The buy exit's login, kept for the next start."""
+        try:
+            self.exit.save_jar()
+        except OSError:
+            LOG.exception("cannot save the cookies of exit %s", self.exit.name)
 
     def target_marker(self, key: str) -> Path:
         return self.marker_path.with_name("%s_%s%s" % (self.marker_path.stem, key, self.marker_path.suffix))
@@ -1412,8 +1494,19 @@ class BoilAutoBuyer:
         pair: random) has passed since the last page came back."""
         gap = pick_seconds(self.cfg["page_spacing_seconds"] if spacing is None else spacing)
         wait = gap - (time.monotonic() - self.last_page_at)
-        if wait > 0:
+        if wait <= 0:
+            return
+        if self.standby is None or (self.standby_ok and not self.repairing) \
+                or threading.current_thread() is not self.buy_thread:
             time.sleep(wait)
+            return
+        end = time.monotonic() + wait
+        while True:  # the browser left on a challenge is helped along meanwhile
+            self.tend_standby()
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.3, left))
 
     def request(self, method: str, url: str, spacing: Any = None,
                 public: bool = False, referer: Optional[str] = None, **kwargs: Any) -> requests.Response:
@@ -1448,8 +1541,12 @@ class BoilAutoBuyer:
         if response.status_code in (403, 429) or is_challenge_page(response.text):
             why = "HTTP %s for %s%s" % (response.status_code, url,
                                         " (Cloudflare challenge)" if cf_challenge(response) else "")
-            # Refused before BOIL acted on it: sent again through another exit.
-            if self.exit_blocked(self.main_exit if public else self.exit, why):
+            # Refused before BOIL acted on it: sent again through another exit
+            # (a logged-in step: the order starts again there, see moved_on).
+            blocked = self.main_exit if public else self.exit
+            if self.exit_blocked(blocked, why):
+                if not public:
+                    self.moved_on(blocked, "被 BOIL 拦了")
                 return self._request(method, url, public, referer, **kwargs)
             raise BlockedError(why)
         if not public:
@@ -1472,15 +1569,19 @@ class BoilAutoBuyer:
             if method != "GET" and not not_sent(exc):
                 raise  # it may have reached BOIL: the checkout's own checks decide
             if backup:
+                before = self.exit
                 self.exit_down(exc)
-                return self._send(session, method, url, **kwargs)
+                self.moved_on(before, "隧道不通")
             minutes = float(self.cfg["direct_fallback_minutes"])
             main = self.main_exit
             main.down_until = time.monotonic() + minutes * 60
+            before = self.exit
             if self.fail_over(main, "tunnel down (%s)" % type(exc).__name__):
                 self.notify("⚠️ <b>BOIL 出口 %s 的隧道不通</b>（%s）\n主账号改走 %s，%g 分钟后没在抢购时换回。"
                             % (html.escape(main.name), html.escape(type(exc).__name__),
                                html.escape(self.main_exit.name), minutes))
+                if session is self.session:
+                    self.moved_on(before, "隧道不通")
                 return self._send(session, method, url, **kwargs)
             main.down_until = float("-inf")
             self.direct_until = time.monotonic() + minutes * 60
@@ -1506,11 +1607,22 @@ class BoilAutoBuyer:
         if rounds > 2 * len(self.exits) + 2:
             # Chromium passes, yet HTTP is still challenged: something else is wrong.
             raise ChallengeError("Cloudflare challenge on %s %d times in a row" % (url, rounds))
+        before = self.exit
         if not public and self.next_exit(exit_):
-            return
+            self.moved_on(before, "要过 Cloudflare 验证")
         self.wait_for_main(url)
         if not public:
             self.use_exit(self.main_exit)
+            if self.exit is not before:
+                self.moved_on(before, "要过 Cloudflare 验证")
+
+    def moved_on(self, before: Exit, why: str) -> None:
+        """The buy line had to leave ``before`` mid-order: the new exit has
+        its own login and cart (BOIL ties both to the IP), so the step is not
+        sent again there; the order starts again at once (retry_now) from the
+        group page. Nothing reached BOIL through ``before`` for this step."""
+        self.retry_now = True
+        raise ChallengeError("exit %s %s: the order starts again through %s" % (before.name, why, self.exit.name))
 
     def next_exit(self, after: Exit) -> bool:
         """The buy line moves to the first good backup after ``after``."""
@@ -1716,9 +1828,12 @@ class BoilAutoBuyer:
         if self.cfg["dormant"] and not near:
             return None
         now = time.monotonic()
+        ready = self.ready_exits() if near else []
         for exit_ in self.exits:
             if now < exit_.next_try or now < max(exit_.down_until, exit_.blocked_until):
                 continue
+            if not exit_.main and exit_ not in ready:
+                continue  # only the ready backups (ready_exits) are kept warm
             if exit_.fresh:
                 return exit_
             if near:
@@ -1733,6 +1848,25 @@ class BoilAutoBuyer:
             if not exit_.main and near and (exit_.stale or age is None or age > limit):
                 return exit_
         return None
+
+    def ready_exits(self) -> List[Exit]:
+        """The exits kept ready (clearance passed, logged in) while a sale may
+        be near: the first ``ready_exits`` in order that can be used now, so
+        the next one (an IPv6 line) steps in for one whose tunnel is down,
+        that BOIL blocked or that did not pass Cloudflare this time (user,
+        2026-12-19: the main account keeps 3 logins, not 6)."""
+        limit = int(self.cfg["ready_exits"] or 0) or len(self.exits)
+        now = time.monotonic()
+        ready: List[Exit] = []
+        for exit_ in self.exits:
+            if now < max(exit_.down_until, exit_.blocked_until) or exit_.tunnel_lost is not None:
+                continue
+            if exit_.failures and not self.exit_ok(exit_):
+                continue  # did not pass: the next one steps in (still retried if it is the main one)
+            ready.append(exit_)
+            if len(ready) >= limit:
+                break
+        return ready
 
     def keep_clearances(self) -> None:
         """Background thread: renew whatever is due, one Chromium at a time."""
@@ -1795,13 +1929,20 @@ class BoilAutoBuyer:
         left = float(self.cfg["presale_check_remaining_minutes"])
         life = float(self.cfg["clearance_lifetime_minutes"])
         for exit_ in self.exits:
+            # Every exit gets its chance again, and every login is checked again
+            # (an exit's IP may have changed since, e.g. HK99U's at ~04:00).
+            exit_.failures, exit_.login_at = 0, None
+        ready = self.ready_exits()
+        for exit_ in self.exits:
+            if exit_ not in ready:
+                exit_.fresh = None  # steps in only for a ready one that can't be used
+                continue
             age = exit_.age_minutes()
             keep = exit_.main and not exit_.stale and age is not None and life - age >= left
             exit_.fresh = "check" if keep else "renew"
             exit_.next_try = min(exit_.next_try, time.monotonic())
-        LOG.info("a sale may be near: %s", ", ".join("%s %s" % (e.fresh, e.name) for e in self.exits))
-        if self.cfg["dormant"]:
-            self.wake_login, self.wake_login_next = True, time.monotonic()  # woken: log in too
+        LOG.info("a sale may be near: %s", ", ".join("%s %s" % (e.fresh, e.name) for e in ready))
+        self.wake_login, self.wake_login_next = True, time.monotonic()  # each ready exit logs in too
         if self.browser_mode:
             try:
                 self.buy_browser()  # started now, not at the first order step (no request yet)
@@ -1813,21 +1954,33 @@ class BoilAutoBuyer:
     def logged_in(page_html: str) -> bool:
         return "logout" in page_html.lower()
 
+    def login_spacing(self) -> Any:
+        """Gaps between the login pages: 1-2 s once a link is armed (a sale
+        is on), the normal page gap otherwise (an alert window: no hurry;
+        user, 2026-12-19)."""
+        return self.cfg["order_spacing_seconds"] if self.armed else None
+
     def ensure_login(self) -> bool:
-        response = self.request("GET", "clientarea.php")
+        """Logged in through the buy exit (each exit has its own login)."""
+        spacing = self.login_spacing()
+        exit_ = self.exit
+        response = self.request("GET", "clientarea.php", spacing=spacing)
         if "login" not in urlparse(response.url).path and self.logged_in(response.text):
+            exit_.login_at = time.monotonic()
             return True
+        exit_.login_at = None
         if not self.email or not self.password:
             self.notify("⚠️ <b>BOIL 抢购：没有账号密码</b>（data/boil_account.env）")
             return False
-        page = self.request("GET", "login")
+        page = self.request("GET", "login", spacing=spacing)
         token = BeautifulSoup(page.text, "lxml").select_one("form.login-form input[name=token]")
-        response = self.request("POST", "login", data={
+        response = self.request("POST", "login", spacing=spacing, data={
             "token": str(token.get("value")) if token else "",
             "username": self.email, "password": self.password, "rememberme": "on",
         })
         if self.logged_in(response.text):
-            LOG.info("logged in to BOIL")
+            LOG.info("logged in to BOIL (exit %s)", exit_.name)
+            exit_.login_at = time.monotonic()
             return True
         error = BeautifulSoup(response.text, "lxml").select_one(".login-form .alert-danger, .alert-danger")
         why = error.get_text(" ", strip=True)[:200] if error else "未知原因"
@@ -1840,20 +1993,46 @@ class BoilAutoBuyer:
         self.beat(login_ok=ok, login_checked_at=_now_iso())
         return ok
 
-    def wake_up_login(self) -> None:
-        """A dormant buyer woken by a sale signal: check the login (and log in)
-        before anything else needs it; tried again every 30 s until it works."""
+    def login_ready(self) -> None:
+        """While a sale may be near: each ready exit logged in through its own
+        session (BOIL ties the login to the IP), one exit per call, the buy
+        exit first, the others once their fresh clearance is in (the normal
+        page gaps: no hurry before a sale). While a link is armed and due
+        within seconds only the buy exit (the others log in when the order
+        moves there, at 1-2 s gaps). A failure is tried again after 30 s."""
+        now = time.monotonic()
+        if now < max(self.wake_login_next, self.blocked_until):
+            return
+        ready = self.ready_exits()
+        hurry = bool(self.armed) and min(entry["next"] for entry in self.armed.values()) < now + 5
+        # Only through a clearance passed for this sale (not one being renewed
+        # or challenged: that would only meet Cloudflare's challenge again).
+        todo = [e for e in ready if e.login_at is None and e.fresh is None and not e.stale
+                and (e is self.exit or (not hurry and self.exit_ok(e)))]
+        todo.sort(key=lambda e: e is not self.exit)
+        if not todo:
+            return
+        exit_, back = todo[0], self.exit
         ok = False
         try:
+            if exit_ is not back:
+                self.use_exit(exit_)
             ok = self.check_login()
         except BlockedError as exc:
             self.blocked(exc)
+        except ChallengeError as exc:
+            LOG.warning("login through exit %s: %s", exit_.name, exc)
+            ok = None  # stale now: logged in once its clearance is renewed
         except Exception:
-            LOG.exception("login check after waking up failed")
+            LOG.exception("login through exit %s failed", exit_.name)
+        finally:
+            self.retry_now = False
+            if self.exit is not back and back in self.exits:
+                self.use_exit(back)
         if ok:
-            self.wake_login = False
-            LOG.info("woken up by a sale signal: logged in")
-        else:
+            exit_.login_at = time.monotonic()
+            LOG.info("sale may be near: logged in through exit %s", exit_.name)
+        elif ok is False:
             self.wake_login_next = time.monotonic() + 30
 
     def empty_cart(self) -> None:
@@ -1889,41 +2068,60 @@ class BoilAutoBuyer:
 
     # -- buying in a browser (order_mode: browser) -----------------------
     def buy_browser(self) -> Any:
-        """The buy line's Chromium (started if needed) going out through the
-        current buy exit, with the HTTP session's login and that exit's
-        clearance put into it. A new exit means a new browser (its proxy is
-        set at start)."""
+        """The buy line's browser (started if needed) going out through the
+        current buy exit, with that exit's login and clearance put into it.
+        A new exit means another browser (its proxy is set at start): the
+        standby one when it is on that exit, else a new one."""
         if self.buy_chrome is not None and (not self.buy_chrome.running or self.buy_chrome_exit is not self.exit):
-            self.stop_buy_browser()
+            if self.standby is not None and self.standby_exit is self.exit and self.standby.running:
+                self.promote_standby()
+            else:
+                self.stop_buy_browser()
         if self.buy_chrome is None:
             exit_ = self.exit
-            profile = str(self.cfg["buy_browser_profile"] or "%s_buy" % self.cfg["browser_profile"])
-            port = int(self.cfg["buy_browser_port"] or int(self.cfg["browser_port"]) + 1)
-            chrome = self.new_browser(profile, port, exit_)
-            chrome.start()
-            chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
-            self.buy_chrome, self.buy_chrome_exit = chrome, exit_
+            if self.standby is not None and self.standby_exit is exit_ and self.standby.running:
+                self.promote_standby()
+            else:
+                profile, port = self.browser_slot(standby=False)
+                chrome = self.new_browser(profile, port, exit_, self.order_playwright())
+                chrome.start()
+                chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
+                self.buy_chrome, self.buy_chrome_exit = chrome, exit_
+                LOG.info("buy browser started (exit %s)", exit_.name)
             self.buy_thread = threading.current_thread()
-            LOG.info("buy browser started (exit %s)", exit_.name)
-        self._cookies_into_browser()
+        self._cookies_into(self.buy_chrome, self.buy_chrome_exit)
         return self.buy_chrome.page
 
     def stop_buy_browser(self) -> None:
         if self.buy_chrome is None:
             return
         try:
-            self._cookies_from_browser()
+            self._cookies_from(self.buy_chrome, self.buy_chrome_exit)
         except Exception:
             LOG.exception("cannot read the buy browser's cookies")
         try:
             self.buy_chrome.stop()
         finally:
-            self.buy_chrome = self.buy_chrome_exit = self.buy_thread = None
+            self.buy_chrome = self.buy_chrome_exit = None
+            if self.standby is None:
+                self.buy_thread = None
             LOG.info("buy browser stopped")
 
-    def _cookies_into_browser(self) -> None:
+    def stop_browsers(self) -> None:
+        self.stop_standby()
+        self.stop_buy_browser()
+        self.buy_thread = None
+        if self.playwright is not None:
+            try:
+                self.playwright.stop()
+            except Exception:
+                LOG.debug("cannot stop Playwright", exc_info=True)
+            self.playwright = None
+
+    def _cookies_into(self, chrome: Any, exit_: Exit) -> None:
+        """``exit_``'s login (its own jar) and newest clearance into ``chrome``."""
         cookies = []
-        for cookie in self.session.cookies:
+        for cookie in exit_.jar:
             if cookie.name == "cf_clearance" or "boil" not in (cookie.domain or ""):
                 continue
             item = {"name": cookie.name, "value": cookie.value or "", "domain": cookie.domain,
@@ -1931,21 +2129,20 @@ class BoilAutoBuyer:
             if cookie.expires:
                 item["expires"] = float(cookie.expires)
             cookies.append(item)
-        if self.exit.cookie:
-            cookies.append({key: value for key, value in self.exit.cookie.items() if key in (
+        if exit_.cookie:
+            cookies.append({key: value for key, value in exit_.cookie.items() if key in (
                 "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")})
         if cookies:
-            self.buy_chrome.page.context.add_cookies(cookies)
+            chrome.page.context.add_cookies(cookies)
 
-    def _cookies_from_browser(self) -> None:
-        """The browser's BOIL cookies back to the HTTP session (the login may
-        have been renewed); a clearance it passed on its own goes to its exit."""
-        if self.buy_chrome is None or not self.buy_chrome.running:
+    def _cookies_from(self, chrome: Any, exit_: Optional[Exit]) -> None:
+        """``chrome``'s BOIL cookies back to its exit's jar (the login may have
+        been renewed); a clearance it passed on its own goes to that exit."""
+        if chrome is None or exit_ is None or not chrome.running:
             return
-        exit_ = self.buy_chrome_exit
-        for item in self.buy_chrome.page.context.cookies(self.base_url):
+        for item in chrome.page.context.cookies(self.base_url):
             if item["name"] == "cf_clearance":
-                if exit_ is not None and str(item["value"]) != str((exit_.cookie or {}).get("value")):
+                if str(item["value"]) != str((exit_.cookie or {}).get("value")):
                     exit_.cookie, exit_.at, exit_.stale, exit_.renew_after = item, time.time(), False, None
                     try:
                         exit_.save()
@@ -1956,16 +2153,205 @@ class BoilAutoBuyer:
                     if exit_.main:
                         self._dress(self.public_session, exit_)
                 continue
-            self.session.cookies.set(item["name"], item["value"], domain=item["domain"], path=item["path"])
-        self._save_cookies()
+            exit_.jar.set(item["name"], item["value"], domain=item["domain"], path=item["path"])
+        try:
+            exit_.save_jar()
+        except OSError:
+            LOG.exception("cannot save the cookies of exit %s", exit_.name)
 
-    def _bpage(self, reload_ok: bool = False) -> SimpleNamespace:
+    def _cookies_into_browser(self) -> None:
+        self._cookies_into(self.buy_chrome, self.buy_chrome_exit)
+
+    def _cookies_from_browser(self) -> None:
+        self._cookies_from(self.buy_chrome, self.buy_chrome_exit)
+
+    # -- the standby browser (user, 2026-12-19) ---------------------------
+    def standby_profile(self) -> str:
+        return str(self.cfg["standby_browser_profile"] or "%s_standby" % self.cfg["browser_profile"])
+
+    def can_buy_through(self, exit_: Optional[Exit]) -> bool:
+        """Ready for an order right now: clearance good (not being renewed for
+        the sale) and logged in there."""
+        return (exit_ is not None and exit_.fresh is None and exit_.login_at is not None and self.exit_ok(exit_)
+                and (exit_.cookie is not None or not exit_.proxy))
+
+    def standby_wanted(self) -> bool:
+        return self.browser_mode and len(self.ready_exits()) > 1
+
+    def standby_target(self) -> Optional[Exit]:
+        """The first ready exit other than the buy exit that can buy now."""
+        return next((e for e in self.ready_exits() if e is not self.exit and self.can_buy_through(e)), None)
+
+    def keep_standby(self) -> None:
+        """Main loop while a sale may be near, for browser accounts with more
+        than one ready exit: next to the buy browser, a second browser on the
+        next ready exit, logged in there (it opens the account page once). It
+        opens only while no renewal browser runs (two browsers an account),
+        and is closed when its exit can't be used any more. A browser left to
+        pass a challenge (repairing) is helped along (see tend_standby)."""
+        if self.standby is not None:
+            if not self.standby.running:
+                self.stop_standby()
+            elif self.repairing or not self.standby_ok:
+                self.tend_standby()
+            elif self.standby_exit is self.exit or not self.can_buy_through(self.standby_exit):
+                LOG.info("standby browser on exit %s not needed or not usable now: closed", self.standby_exit.name)
+                self.stop_standby()
+            return
+        if self.buy_chrome is None or not self.standby_wanted():
+            return
+        target = self.standby_target()
+        if target is None or self.chrome_lock.locked() or self.due_renewal() is not None:
+            return
+        profile, port = self.browser_slot(standby=True)
+        chrome = self.new_browser(profile, port, target, self.order_playwright())
+        chrome.start()
+        chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
+        self.standby, self.standby_exit, self.standby_ok, self.repairing = chrome, target, False, False
+        self.buy_thread = threading.current_thread()
+        self._cookies_into(chrome, target)
+        LOG.info("standby browser started (exit %s)", target.name)
+        self.pace()
+        try:
+            chrome.page.goto(urljoin(self.base_url, "clientarea.php"), wait_until="domcontentloaded")
+        except Exception:
+            LOG.warning("standby browser: account page did not open (exit %s)", target.name, exc_info=True)
+        self.last_page_at = time.monotonic()
+        self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+        self.tend_standby()
+
+    def tend_standby(self) -> None:
+        """A look at the second browser (between order steps too): past
+        Cloudflare's challenge -> usable (its clearance and login read back);
+        still on it -> the box clicked, one fresh look at the account page
+        after browser_reload_seconds; given up after twice
+        browser_challenge_seconds (the keeper renews that exit instead)."""
+        chrome, exit_ = self.standby, self.standby_exit
+        if chrome is None or exit_ is None or (self.standby_ok and not self.repairing):
+            return
+        if self.buy_thread is not None and threading.current_thread() is not self.buy_thread:
+            return  # Playwright objects belong to the thread that started them
+        try:
+            page = chrome.page
+            title, text, url = page.title(), page.content(), page.url
+        except Exception:  # navigating
+            return
+        if re.search(r"attention required|access denied|blocked", title, re.I):
+            self.stop_standby()
+            self.exit_blocked(exit_, "第二个浏览器被拦：%s" % title)
+            return
+        if text and not browser_challenge(title, url, text):
+            if not self.logged_in(text):
+                LOG.warning("standby browser on exit %s is logged out: closed (logged in again first)", exit_.name)
+                exit_.login_at = None
+                self.stop_standby()
+                return
+            self._cookies_from(chrome, exit_)
+            exit_.stale = False
+            if self.repairing:
+                LOG.info("browser left on exit %s passed Cloudflare after %.0fs: standby again",
+                         exit_.name, time.monotonic() - self.repair_since)
+            self.standby_ok, self.repairing = True, False
+            return
+        waited = time.monotonic() - self.repair_since
+        if self.repair_clicker is not None:
+            self.repair_clicker.maybe(page)
+        if waited >= float(self.cfg["browser_reload_seconds"]) and not self.repair_reloaded:
+            self.repair_reloaded = True
+            LOG.warning("browser on exit %s still on the challenge after %.0fs: opening the account page",
+                        exit_.name, waited)
+            self.save_debug("standby-%s" % exit_.name, page)
+            try:
+                page.goto(urljoin(self.base_url, "clientarea.php"), wait_until="commit", timeout=10000)
+            except Exception:
+                LOG.debug("standby reload failed", exc_info=True)
+            self.repair_clicker = self.clicker()
+        elif waited >= 2 * float(self.cfg["browser_challenge_seconds"]):
+            LOG.warning("browser on exit %s did not pass in %.0fs: closed", exit_.name, waited)
+            exit_.stale = True
+            self.stop_standby()
+
+    def stop_standby(self) -> None:
+        if self.standby is None:
+            return
+        try:
+            if self.standby_ok and not self.repairing:
+                self._cookies_from(self.standby, self.standby_exit)
+        except Exception:
+            LOG.exception("cannot read the standby browser's cookies")
+        try:
+            self.standby.stop()
+        finally:
+            LOG.info("standby browser stopped (exit %s)", self.standby_exit.name if self.standby_exit else "?")
+            self.standby = self.standby_exit = None
+            self.standby_ok = self.repairing = False
+
+    def promote_standby(self) -> None:
+        """The standby browser becomes the buy browser (its exit is the buy
+        exit now); the old buy browser, if Cloudflare holds it, stays to pass
+        there (repairing), else it is closed."""
+        old, old_exit = self.buy_chrome, self.buy_chrome_exit
+        self.buy_chrome, self.buy_chrome_exit = self.standby, self.standby_exit
+        self.standby = self.standby_exit = None
+        self.standby_ok = self.repairing = False
+        if old is not None and old.running and old_exit is not None and old_exit.stale:
+            self.standby, self.standby_exit, self.repairing, self.standby_ok = old, old_exit, True, False
+            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+        elif old is not None:
+            try:
+                self._cookies_from(old, old_exit)
+                old.stop()
+            except Exception:
+                LOG.exception("cannot stop the old buy browser")
+        LOG.info("buy browser: now the one on exit %s", self.buy_chrome_exit.name)
+
+    def leave_challenge(self) -> None:
+        """Cloudflare's challenge in the buy browser (before the order is
+        submitted): the order does not wait for it (user, 2026-12-19).
+        - the standby browser is ready: the order goes on there at once, and
+          the challenged one stays to pass (repairing; ready again after);
+        - else another ready exit can buy: the challenged browser stays to pass
+          if the second slot is free, else it is closed, and a new browser
+          opens on that exit (~2 s);
+        - else nothing: the buy browser waits for the challenge itself.
+        Leaving raises ChallengeError; the order starts again at once there
+        (its own login and cart)."""
+        exit_ = self.buy_chrome_exit
+        if exit_ is None:
+            return
+        if self.standby is not None and self.standby_ok and not self.repairing \
+                and self.can_buy_through(self.standby_exit):
+            exit_.stale = True
+            self.use_exit(self.standby_exit)
+            self.promote_standby()
+            self.moved_on(exit_, "浏览器要过 Cloudflare 验证（留在那边过，订单马上改到第二个浏览器）")
+        other = next((e for e in self.ready_exits() if e not in (exit_, self.standby_exit)
+                      and self.can_buy_through(e)), None)
+        if other is None:
+            return
+        exit_.stale = True
+        chrome = self.buy_chrome
+        self.buy_chrome = self.buy_chrome_exit = None
+        if self.standby is None:
+            self.standby, self.standby_exit, self.repairing, self.standby_ok = chrome, exit_, True, False
+            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+        else:
+            try:
+                chrome.stop()
+            except Exception:
+                LOG.exception("cannot stop the challenged buy browser")
+        self.use_exit(other)
+        self.moved_on(exit_, "浏览器要过 Cloudflare 验证（订单改到 %s 的新浏览器）" % other.name)
+
+    def _bpage(self, reload_ok: bool = False, leave_ok: bool = True) -> SimpleNamespace:
         """The page the buy browser is on, once it is loaded and past
         Cloudflare's challenge (it passes by itself, or with a click on the
         box). A block page blocks the exit (the link stays armed, next try
         elsewhere). ``reload_ok``: a page this browser opened itself (a GET),
         reloaded once if the challenge stays up browser_reload_seconds; never
-        a form post's answer, which a reload could send again."""
+        a form post's answer, which a reload could send again. ``leave_ok``:
+        before the order is submitted the order moves to another browser or
+        exit instead of waiting (see leave_challenge); never after 完成訂購."""
         page = self.buy_chrome.page
         deadline = time.monotonic() + float(self.cfg["browser_challenge_seconds"])
         challenged = False
@@ -1997,10 +2383,13 @@ class BoilAutoBuyer:
                     break
             if not challenged and text:
                 challenged = True
-                LOG.warning("buy browser: Cloudflare challenge on %s (exit %s), waiting", page.url, self.exit.name)
+                LOG.warning("buy browser: Cloudflare challenge on %s (exit %s)", page.url, self.exit.name)
                 clicker = self.clicker()
                 if reload_ok:
                     reload_at = time.monotonic() + float(self.cfg["browser_reload_seconds"])
+            if challenged and leave_ok:
+                self.leave_challenge()  # raises when the order can go on elsewhere
+                self.tend_standby()     # the other browser may get there first
             if clicker is not None:
                 clicker.maybe(page)
             if reload_at is not None and time.monotonic() >= reload_at:
@@ -2146,7 +2535,7 @@ class BoilAutoBuyer:
                     % (int(self.cfg["checkout_alert_seconds"]), html.escape(name),
                        html.escape(urljoin(self.base_url, "clientarea.php?action=invoices"))))
             time.sleep(0.2)
-        response = self._bpage()
+        response = self._bpage(leave_ok=False)  # after 完成訂購: never another browser
         self._cookies_from_browser()
         return response
 
@@ -2447,6 +2836,9 @@ class BoilAutoBuyer:
                 try:
                     response = future.result(timeout=1)
                     break
+                except ChallengeError:
+                    pool.shutdown(wait=False)
+                    raise  # its tunnel refused it (nothing sent): again through the next exit
                 except concurrent.futures.TimeoutError:
                     if not alerted and time.monotonic() - started >= float(self.cfg["checkout_alert_seconds"]):
                         alerted = True
@@ -2503,7 +2895,9 @@ class BoilAutoBuyer:
             except requests.ConnectionError as exc:
                 if self.exit.main or not not_sent(exc):
                     raise
+                before = self.exit
                 self.exit_down(exc)
+                self.moved_on(before, "隧道不通")
 
     def record_order(self, pid: str, name: str, cycle_label: str, invoice: str,
                      total: float, balance: Optional[float], target: Dict[str, Any]) -> str:
@@ -2920,14 +3314,18 @@ class BoilAutoBuyer:
         burst_open = (any(self.armed[url]["public"] and self.bursting(url) for url in due)
                       and self.burst_now()[0])
         fresh = float(self.cfg["burst_lead_seconds"]) + float(self.cfg["burst_tail_seconds"]) + 30
-        since_check = time.monotonic() - self.last_login_check
         try:
+            if due and any(self.armed[url]["public"] for url in due):
+                self.pick_exit()
+            # The buy exit's own login (each exit has one): never checked, or not lately.
+            checked = (self.exit.login_at if self.exit.login_at is not None else
+                       self.last_login_check if self.exit is self.home else float("-inf"))
+            since_check = time.monotonic() - checked
             if due and any(self.armed[url]["public"] for url in due) and (
                     since_check > 600 or (burst_open and since_check > fresh)):
                 # Warm up: be logged in with an empty cart before the first order
                 # (and again as each burst starts). The cart is opened only if it
                 # may hold something (user, 2026-12-10: no regular cart checks).
-                self.pick_exit()
                 if not self.check_login():
                     for entry in self.armed.values():
                         entry["next"] = time.monotonic() + 300
@@ -2970,6 +3368,11 @@ class BoilAutoBuyer:
                 # Not a block and nothing was sent: the link stays armed.
                 LOG.warning("%s: %s", url, exc)
                 result = OrderResult.WAIT
+                if self.retry_now:
+                    # Moved to another exit mid-order: again at once from there.
+                    self.retry_now = False
+                    entry["next"] = time.monotonic()
+                    continue
             except Exception as exc:  # a page changed under us; retry next round
                 LOG.exception("attempt on %s failed", url)
                 result = OrderResult.WAIT
@@ -3178,10 +3581,17 @@ class BoilAutoBuyer:
                         LOG.info("trigger from %s arms nothing: %s", trigger.get("source"), trigger.get("urls"))
                 # The keeper renews the clearances (backups too while this is set).
                 near = self.sale_near(bool(self.armed) or alert_every(str(self.cfg["alert_file"])) is not None)
-                if self.buy_chrome is not None and not near:
-                    self.stop_buy_browser()
-                if near and self.wake_login and time.monotonic() >= max(self.wake_login_next, self.blocked_until):
-                    self.wake_up_login()
+                if (self.buy_chrome is not None or self.standby is not None) and not near:
+                    self.stop_browsers()
+                if not near:
+                    self.wake_login = False
+                elif self.wake_login:  # set by the sale signal
+                    self.login_ready()
+                    try:
+                        self.keep_standby()
+                    except Exception:
+                        LOG.exception("standby browser failed")
+                        self.stop_standby()
                 if near:
                     self.preread_invoice()
                 self.go_home()
@@ -3202,7 +3612,7 @@ class BoilAutoBuyer:
                 # Triggers are looked for more often while a sale may be near.
                 time.sleep(0.2 if self.rushing() or alert_every(str(self.cfg["alert_file"])) else 1)
         finally:
-            self.stop_buy_browser()
+            self.stop_browsers()
             self.beat(state="stopped", detail="进程已退出")
         return 0
 
@@ -3285,7 +3695,7 @@ class BoilAutoBuyer:
         finally:
             print("order flow took %.1fs (%s)" % (time.monotonic() - started,
                                                  "browser" if self.browser_mode else "http"))
-            self.stop_buy_browser()
+            self.stop_browsers()
         return 0
 
 

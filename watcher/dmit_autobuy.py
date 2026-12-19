@@ -62,6 +62,7 @@ from .fox import TurnstileClicker
 from .providers.base import ParseError
 from .providers.dmit import DmitProvider, keyword_hit
 from .telegram import TelegramClient, TelegramError
+from .voice_guard import DEFAULTS as BOIL_SIGNALS, read_signals
 
 
 LOG = logging.getLogger("dmit_autobuy")
@@ -118,6 +119,11 @@ DEFAULTS: Dict[str, Any] = {
     "probe_profile_dir": "data/dmit_probe",
     "probe_cdp_port": 9299,
     "probe_hosts": ["www.dmit.io", "dmit.io", "challenges.cloudflare.com"],
+    # While a BOIL sale may be on (an alert window, a link armed or an order
+    # going on in any BOIL buyer, as the voice guard reads them), no probe
+    # and no routine login check: their browser's memory goes to the BOIL
+    # buyers (user, 2026-12-19). Triggers (monitor, TG) are still acted on.
+    "pause_for_boil": True,
     "debug_dir": "data/debug/dmit_autobuy",
 }
 INVOICE_ID = re.compile(r"viewinvoice\.php\?id=(\d+)")
@@ -359,6 +365,7 @@ class DmitAutoBuyer:
         self.login_ok: Optional[bool] = None
         self.known_invoice: Optional[int] = None
         self.last_probe_text = "还没查过"
+        self.boil_paused = False
         self._retried_cart = False
         self.failures = 0
         self.drop_until = float("-inf")
@@ -854,8 +861,24 @@ class DmitAutoBuyer:
         return in_stock
 
     # -- main loop -----------------------------------------------------------
+    def boil_busy(self) -> bool:
+        """A BOIL sale may be on (see pause_for_boil); the change is logged."""
+        busy = False
+        if self.cfg["pause_for_boil"]:
+            try:
+                windows, links, ordering = read_signals(dict(BOIL_SIGNALS), time.time())
+                busy = bool(windows or links or ordering)
+            except Exception:
+                LOG.exception("cannot read the BOIL sale signals")
+        if busy != self.boil_paused:
+            self.boil_paused = busy
+            LOG.info("BOIL sale signal %s: probes %s", "on" if busy else "over", "paused" if busy else "back")
+        return busy
+
     def idle_detail(self) -> str:
         login = {True: "登录 ✓", False: "登录 ✗", None: "登录未查"}[self.login_ok]
+        if self.boil_paused:
+            return "BOIL 可能在开抢：探寻暂停（浏览器内存让给 BOIL），TG/监控提醒照常。%s" % login
         return "探寻组：%s；上次 %s；下次约 %d 秒后。%s" % (
             "、".join(item.name for item in self.probes.crew()) or "全部不通",
             self.last_probe_text, self.probes.due_in(), login)
@@ -885,7 +908,8 @@ class DmitAutoBuyer:
                     LOG.info("trigger from %s: %s", trigger.get("source"), str(trigger.get("text"))[:120])
                     self.armed_until = now + float(self.cfg["arm_minutes"]) * 60
                     self.next_armed_check = now
-                if self.login_due():
+                busy = self.boil_busy()
+                if self.login_due() and not busy:
                     self.last_login_check = now
                     try:
                         self.chrome.start()
@@ -905,7 +929,7 @@ class DmitAutoBuyer:
                     self.next_armed_check = now + float(self.cfg["arm_poll_seconds"])
                     if self.attempt("TG/监控提醒") == OrderResult.BOUGHT:
                         continue
-                elif self.probe_round():
+                elif not busy and self.probe_round():
                     if self.attempt("探寻组看到有货") == OrderResult.WAIT and time.monotonic() >= self.drop_until:
                         self.notify("😶 DMIT %s：探寻看到有货，但下单时已经没货了（或刚试过）。继续探寻。"
                                     % html.escape(str(self.cfg["product_label"])))

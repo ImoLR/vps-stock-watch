@@ -1039,6 +1039,14 @@ class BuyerTest(unittest.TestCase):
                 return site.request(method, url, **kwargs)
 
             buyer.session.request = mock.Mock(side_effect=request)
+            # BOIL ties the login and the cart to the IP (2026-12-19): the step is
+            # not sent again through the next exit, the order starts again there.
+            for left in ("main", "dw"):
+                with self.assertRaises(ba.ChallengeError):
+                    buyer.order("540")
+                self.assertTrue(buyer.retry_now)
+                buyer.retry_now = False
+                self.assertNotEqual(buyer.exit.name, left)
             self.assertEqual(buyer.order("540"), ba.OrderResult.BOUGHT)
             confs = [item for item in seen if "a=confproduct" in item[1] and item[0] == "POST"]
             # The POST went out three times: main, backup 1 (both challenged), backup 2.
@@ -1048,6 +1056,10 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(buyer.session.headers["User-Agent"], "UA-bv")
             self.assertEqual(site.configured, ["annually"])  # BOIL saw it once
             self.assertTrue(buyer.main_exit.stale and buyer.exits[1].stale)
+            # Each exit its own login (cookie jar); the buy line uses bv's now.
+            self.assertIs(buyer.session.cookies, buyer.exits[2].jar)
+            self.assertIsNot(buyer.exits[0].jar, buyer.exits[2].jar)
+            self.assertTrue(buyer.exits[0].cart_dirty)  # main's cart got the product, never emptied there
             # The next buy starts on the first good exit.
             buyer.pick_exit()
             self.assertEqual(buyer.exit.name, "bv")
@@ -1066,6 +1078,9 @@ class BuyerTest(unittest.TestCase):
                 return site.post_checkout(url, **kwargs)
 
             buyer.session.post = mock.Mock(side_effect=post)
+            with self.assertRaises(ba.ChallengeError):  # started again on dw (its own login and cart)
+                buyer.order("540")
+            self.assertEqual(buyer.exit.name, "dw")
             self.assertEqual(buyer.order("540"), ba.OrderResult.BOUGHT)
             self.assertEqual(exits, ["main", "dw"])
             self.assertEqual(site.invoices, [70, 71])  # one order
@@ -1100,7 +1115,7 @@ class BuyerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             buyer = self.exits_buyer(tmp, FakeSite())
             buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
-            buyer.session.request = mock.Mock(return_value=self.challenge())
+            buyer.public_session.request = mock.Mock(return_value=self.challenge())
 
             def renew(exit_=None, keep=False):  # Chromium passes every time ...
                 exit_.at, exit_.stale = time.time(), False
@@ -1109,8 +1124,8 @@ class BuyerTest(unittest.TestCase):
             buyer.cfg["urgent_retry_seconds"] = 0
             with patch.object(buyer, "refresh_clearance", side_effect=renew):
                 with self.assertRaises(ba.ChallengeError):  # ... but HTTP never does
-                    buyer.request("GET", "cart.php?a=view")
-            self.assertEqual(buyer.session.request.call_count, 2 * 3 + 3)
+                    buyer.request("GET", "store/festive-offer", public=True)
+            self.assertEqual(buyer.public_session.request.call_count, 2 * 3 + 3)
 
     def test_wait_for_the_main_exit_gives_up_and_keeps_the_link(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1139,8 +1154,11 @@ class BuyerTest(unittest.TestCase):
                 return site.request(method, url, **kwargs)
 
             buyer.session.request = mock.Mock(side_effect=request)
-            self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
+            with self.assertRaises(ba.ChallengeError):  # bv has its own login: started again there
+                buyer.request("GET", "clientarea.php")
+            self.assertTrue(buyer.retry_now)
             self.assertEqual(buyer.exit.name, "bv")
+            self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
             self.assertFalse(buyer.exit_ok(buyer.exits[1]))
             self.assertEqual(buyer.direct_until, float("-inf"))  # the main route is untouched
 
@@ -1263,7 +1281,12 @@ class BuyerTest(unittest.TestCase):
                 if len(loops) == 3:  # a while asleep, then an alert window opens
                     self.assertEqual(buyer.due_renewal(), None)  # no routine renewal, however old
                     ba.open_alert(buyer.cfg["alert_file"], "announce", 20, 3)
-                if len(loops) >= 5:
+                if len(loops) == 4:
+                    # Woken: the exit is due its sale renewal; no login before it is in.
+                    self.assertIs(buyer.due_renewal(), buyer.main_exit)
+                    buyer.check_login.assert_not_called()
+                    buyer.main_exit.fresh = None  # (the keeper renewed it)
+                if len(loops) >= 6:
                     buyer.stopping = True
 
             with patch.object(ba.time, "sleep", side_effect=sleep), patch.object(buyer.switch, "startup"), \
@@ -1274,11 +1297,10 @@ class BuyerTest(unittest.TestCase):
             self.assertIn("休眠", buyer.sent[0])
             self.assertEqual(site.calls, [])
             buyer.refresh_clearance.assert_not_called()
-            # Woken by the window: logged in once, the exits are due a renewal.
+            # Woken by the window: logged in once, with the clearance renewed for it.
             buyer.check_login.assert_called_once_with()
-            self.assertFalse(buyer.wake_login)
+            self.assertIsNotNone(buyer.main_exit.login_at)
             self.assertTrue(buyer.near_sale)
-            self.assertIs(buyer.due_renewal(), buyer.main_exit)
 
     def test_order_steps_wait_a_random_1_to_2_s_after_each_page(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1341,7 +1363,9 @@ class BuyerTest(unittest.TestCase):
                 return site.request(method, url, **kwargs)
 
             buyer.session.request = mock.Mock(side_effect=request)
-            self.assertIn("logout", buyer.request("GET", "clientarea.php").text)  # sent again through dw
+            with self.assertRaises(ba.ChallengeError):  # dw has its own login: started again there
+                buyer.request("GET", "clientarea.php")
+            self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
             self.assertIs(buyer.main_exit, b158)
             self.assertTrue(b158.main and not hk.main)
             self.assertEqual(buyer.public_session.proxies["https"], "socks5h://127.0.0.1:1083")
@@ -1367,6 +1391,9 @@ class BuyerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             buyer = self.exits_buyer(tmp, FakeSite())
             buyer.session.request = mock.Mock(return_value=resp("Attention Required! | Cloudflare", status=403))
+            for _ in range(2):  # blocked: the order starts again on the next exit
+                with self.assertRaises(ba.ChallengeError):
+                    buyer.request("GET", "clientarea.php")
             with self.assertRaises(ba.BlockedError):
                 buyer.request("GET", "clientarea.php")
             self.assertEqual(buyer.session.request.call_count, 3)  # each exit once
@@ -1384,6 +1411,8 @@ class BuyerTest(unittest.TestCase):
                 return site.request(method, url, **kwargs)
 
             buyer.session.request = mock.Mock(side_effect=request)
+            with self.assertRaises(ba.ChallengeError):  # dw has its own login: started again there
+                buyer.request("GET", "clientarea.php")
             self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
             self.assertEqual(buyer.main_exit.name, "dw")
             self.assertEqual(buyer.direct_until, float("-inf"))
@@ -2137,6 +2166,234 @@ class BuyerTest(unittest.TestCase):
             self.assertFalse(buyer.bursting(url))
             buyer.presale_seen = {"540": time.time() - 3600}
             self.assertTrue(buyer.bursting(url))
+
+
+    # -- ready exits, one login per exit, the standby browser (user, 2026-12-19) --
+    def v6_exits(self, buyer, tmp):
+        v6 = [ba.Exit(name, "socks5://127.0.0.1:%d" % port, Path(tmp) / ("c_%s.json" % name), family="ipv6", via=via)
+              for name, port, via in (("main-v6", 1189, "main"), ("dw-v6", 1190, "dw"), ("bv-v6", 1191, "bv"))]
+        buyer.exits += v6
+        return v6
+
+    def test_three_ready_exits_and_ipv6_steps_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.exits_buyer(tmp, FakeSite())
+            main, dw, bv = buyer.exits
+            main_v6, dw_v6, _ = self.v6_exits(buyer, tmp)
+            buyer.cfg["ready_exits"] = 3
+            self.assertEqual(buyer.ready_exits(), [main, dw, bv])
+            bv.tunnel_lost = time.monotonic()  # 马年's tunnel is down: the first IPv6 line steps in
+            buyer.presale_signal()
+            self.assertEqual([e.fresh for e in buyer.exits], ["check", "renew", None, "renew", None, None])
+            renewed = []
+
+            def renew(exit_=None, keep=False):
+                renewed.append(exit_.name)
+                exit_.cookie, exit_.at, exit_.stale = {"value": "clr"}, time.time(), False
+                return True
+
+            buyer.near_sale = True
+            with patch.object(buyer, "refresh_clearance", side_effect=renew):
+                while True:
+                    exit_ = buyer.due_renewal()
+                    if exit_ is None:
+                        break
+                    buyer.renew(exit_)
+            self.assertEqual(renewed, ["main", "dw", "main-v6"])  # 3 lines, not 6
+            # dw does not pass: the next IPv6 line steps in for it.
+            dw.failures, dw.stale = 1, True
+            self.assertEqual(buyer.ready_exits(), [main, main_v6, dw_v6])
+            self.assertIs(buyer.due_renewal(), dw_v6)
+
+    def test_each_ready_exit_logs_in_through_its_own_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite()
+            buyer = self.exits_buyer(tmp, site)
+            main, dw, bv = buyer.exits
+            buyer.cfg["ready_exits"] = 2
+            buyer.cfg["order_spacing_seconds"] = [1.0, 2.0]
+            logins = []
+            paces = []
+            check_login = buyer.check_login
+
+            def login():
+                logins.append((buyer.exit.name, buyer.session.cookies is buyer.exit.jar))
+                return check_login()
+
+            buyer.check_login = mock.Mock(side_effect=login)
+            buyer.pace = lambda spacing=None: paces.append(spacing)
+            buyer.presale_signal()
+            buyer.login_ready()
+            self.assertEqual(logins, [])  # not before the clearance renewed for this sale
+            main.fresh = None
+            buyer.login_ready()
+            buyer.login_ready()  # dw's renewal still to come
+            dw.fresh, dw.at = None, time.time()
+            buyer.login_ready()
+            buyer.login_ready()  # nothing left: bv is not one of the 2 ready exits
+            self.assertEqual(logins, [("main", True), ("dw", True)])
+            self.assertIsNotNone(main.login_at)
+            self.assertIsNotNone(dw.login_at)
+            self.assertIsNone(bv.login_at)
+            self.assertIs(buyer.exit, main)  # the buy line is back on its exit
+            self.assertEqual(paces, [None, None])  # an alert window: the normal page gaps
+            # A sale on (a link armed): the login pages 1-2 s apart.
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            paces.clear()
+            buyer.use_exit(bv)
+            buyer.ensure_login()
+            self.assertEqual(paces, [[1.0, 2.0]])
+            # The next sale signal checks every login again.
+            buyer.presale_signal()
+            self.assertIsNone(main.login_at)
+
+    def browser_buyer(self, tmp):
+        """A browser account with three exits, each logged in with a good clearance."""
+        buyer = self.exits_buyer(tmp, FakeSite())
+        buyer.browser_mode = True
+        for exit_ in buyer.exits:
+            exit_.login_at, exit_.fresh = time.monotonic(), None
+        return buyer
+
+    @staticmethod
+    def fake_browser(name, titles):
+        """A browser whose page shows ``titles`` in turn (the last one stays)."""
+        chrome = mock.Mock()
+        chrome.profile_dir = Path(name)
+        chrome.running = True
+        shown = list(titles)
+
+        def title():
+            return shown.pop(0) if len(shown) > 1 else shown[0]
+
+        def content():
+            return ("<title>%s</title>" % chrome.page.title.last) + '<a href="logout.php">登出</a>'
+
+        def read_title():
+            chrome.page.title.last = title()
+            return chrome.page.title.last
+
+        chrome.page.title = mock.Mock(side_effect=read_title)
+        chrome.page.title.last = titles[0]
+        chrome.page.content = mock.Mock(side_effect=content)
+        chrome.page.url = BASE + "store/festive-offer"
+        chrome.page.frames = []
+        chrome.page.context.cookies.return_value = []
+
+        def stop():
+            chrome.running = False
+
+        chrome.stop = mock.Mock(side_effect=stop)
+        return chrome
+
+    def test_challenged_buy_browser_hands_the_order_to_the_standby_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.browser_buyer(tmp)
+            main, dw, bv = buyer.exits
+            wall = "Just a moment..."
+            buy = self.fake_browser("buy", [wall])
+            spare = self.fake_browser("standby", ["BoilCloud"])
+            buyer.buy_chrome, buyer.buy_chrome_exit = buy, main
+            buyer.standby, buyer.standby_exit, buyer.standby_ok = spare, dw, True
+            with self.assertRaises(ba.ChallengeError):
+                buyer._bpage(reload_ok=True)
+            # The order goes on in the standby (dw) at once; the challenged one stays to pass.
+            self.assertTrue(buyer.retry_now)
+            self.assertIs(buyer.exit, dw)
+            self.assertIs(buyer.session.cookies, dw.jar)
+            self.assertEqual((buyer.buy_chrome, buyer.buy_chrome_exit), (spare, dw))
+            self.assertEqual((buyer.standby, buyer.standby_exit, buyer.repairing), (buy, main, True))
+            self.assertTrue(main.stale)
+            buy.stop.assert_not_called()
+            buyer.retry_now = False
+            # dw challenged too, main still on its challenge: dw's browser closes and
+            # the order moves to bv (a new browser there, its clearance and login).
+            spare.page.title = mock.Mock(return_value=wall)
+            spare.page.content = mock.Mock(return_value="<title>%s</title>" % wall)
+            buy.page.title = mock.Mock(return_value=wall)
+            buy.page.content = mock.Mock(return_value="<title>%s</title>" % wall)
+            with self.assertRaises(ba.ChallengeError):
+                buyer._bpage(reload_ok=True)
+            spare.stop.assert_called_once()
+            self.assertIsNone(buyer.buy_chrome)
+            self.assertIs(buyer.exit, bv)
+            self.assertEqual((buyer.standby, buyer.standby_exit), (buy, main))  # still passing there
+            # bv challenged as well, nothing else left: it waits there, and the
+            # first browser to pass wins: main's passes first -> back to it.
+            third = self.fake_browser("buy2", [wall])
+            buyer.buy_chrome, buyer.buy_chrome_exit = third, bv
+            passed = iter([False, False, True])  # main's browser passes on the third look
+
+            def tend():
+                if buyer.repairing and next(passed, True):
+                    buyer.standby_ok, buyer.repairing = True, False
+                    main.stale = False
+            clock = [0.0]
+            with patch.object(buyer, "tend_standby", side_effect=tend), \
+                    patch.object(ba.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                with self.assertRaises(ba.ChallengeError):
+                    buyer._bpage(reload_ok=True)
+            self.assertIs(buyer.exit, main)
+            self.assertEqual((buyer.buy_chrome, buyer.standby, buyer.standby_exit), (buy, third, bv))
+            self.assertTrue(buyer.repairing)
+
+    def test_no_other_browser_after_the_order_is_submitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.browser_buyer(tmp)
+            main, dw, _ = buyer.exits
+            buy = self.fake_browser("buy", ["Just a moment..."])
+            spare = self.fake_browser("standby", ["BoilCloud"])
+            buyer.buy_chrome, buyer.buy_chrome_exit = buy, main
+            buyer.standby, buyer.standby_exit, buyer.standby_ok = spare, dw, True
+            clock = [0.0]
+            with patch.object(ba.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(ba.time, "monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaises(ba.ChallengeError):
+                    buyer._bpage(leave_ok=False)  # after 完成訂購: wait there, never elsewhere
+            self.assertIs(buyer.exit, main)
+            self.assertFalse(buyer.retry_now)
+            self.assertIs(buyer.standby, spare)
+
+    def test_standby_opens_on_the_next_ready_exit_and_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.browser_buyer(tmp)
+            main, dw, bv = buyer.exits
+            buyer.buy_chrome, buyer.buy_chrome_exit = self.fake_browser("buy", ["BoilCloud"]), main
+            started = []
+
+            def new_browser(profile, port, exit_, playwright=None):
+                chrome = self.fake_browser(profile, ["Just a moment...", "BoilCloud"])
+                started.append((profile, port, exit_.name, chrome))
+                return chrome
+
+            with patch.object(buyer, "new_browser", side_effect=new_browser), \
+                    patch.object(buyer, "order_playwright", return_value=None), \
+                    patch.object(buyer, "due_renewal", return_value=None):
+                buyer.keep_standby()
+            self.assertEqual([item[:3] for item in started],
+                             [(buyer.standby_profile(), int(buyer.cfg["browser_port"]) + 2, "dw")])
+            chrome = started[0][3]
+            chrome.page.goto.assert_called_once_with(BASE + "clientarea.php", wait_until="domcontentloaded")
+            self.assertFalse(buyer.standby_ok)  # still on the challenge
+            buyer.keep_standby()
+            self.assertTrue(buyer.standby_ok)  # passed, logged in: ready
+            # Its exit can't buy any more (challenged elsewhere): closed.
+            dw.stale = True
+            buyer.keep_standby()
+            self.assertIsNone(buyer.standby)
+            chrome.stop.assert_called_once()
+
+    def test_browser_account_stays_on_the_exit_it_moved_to(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buyer = self.browser_buyer(tmp)
+            main, dw, _ = buyer.exits
+            buyer.use_exit(dw)
+            buyer.buy_chrome, buyer.buy_chrome_exit = self.fake_browser("buy", ["BoilCloud"]), dw
+            buyer.pick_exit()
+            self.assertIs(buyer.exit, dw)  # main is fine again, but no going back and forth
+            dw.stale = True
+            buyer.pick_exit()
+            self.assertIs(buyer.exit, main)
 
 
 class MonitorHookTest(unittest.TestCase):

@@ -117,13 +117,16 @@ class FoxSession:
 
     def __init__(self, profile_dir: str, identity_file: str, proxy: str = "",
                  os_name: str = "windows", locale: str = "zh-TW", timezone: str = "Asia/Taipei",
-                 humanize_seconds: float = 0.0):
+                 humanize_seconds: float = 0.0, playwright: Any = None):
         self.profile_dir = Path(profile_dir)
         self.identity_file = Path(identity_file)
         self.proxy = proxy
         self.os_name, self.locale, self.timezone = os_name, locale, timezone
         # Longest human-like mouse movement before a click (Camoufox's default 1.5 s).
         self.humanize_seconds = humanize_seconds
+        # One Playwright per thread: two browsers driven from one thread share
+        # one (``playwright``, started and stopped by its owner).
+        self._shared = playwright
         self._playwright: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -153,7 +156,7 @@ class FoxSession:
             options["proxy"] = {"server": self.proxy}
         LOG.info("starting Camoufox (profile %s)", self.profile_dir)
         started = time.monotonic()
-        self._playwright = sync_playwright().start()
+        self._playwright = self._shared or sync_playwright().start()
         try:
             self.context = NewBrowser(self._playwright, from_options=options, persistent_context=True, headless=False)
             pages = self.context.pages
@@ -176,7 +179,7 @@ class FoxSession:
                 self.context.close()  # flushes the profile's cookies
             except Exception:
                 pass
-        if self._playwright is not None:
+        if self._playwright is not None and self._shared is None:
             try:
                 self._playwright.stop()
             except Exception:

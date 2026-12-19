@@ -271,6 +271,20 @@ boil_autobuy:
   # login, top-up, exits): A = happyli1 (this section), B = accounts.b below
   # (boil-autobuy-b.service, --account b). Telegram names the account.
   label: A号
+  # Since 2026-12-19 (user): A buys in Camoufox like C/D (its clearances
+  # are passed in Camoufox too, one fixed identity: data/boil_fox_profile.fox.json),
+  # and sleeps until a sale signal like every other account (after its one
+  # setup test): no routine renewals or login checks; Cloudflare's level is
+  # raised for a sale anyway. B stays on plain Chromium. A sale signal keeps
+  # 3 exits ready, each with a fresh clearance AND its own login (BOIL ties
+  # the login to the IP): HK99U, 158, 马年; an IPv6 line steps in for one
+  # that is down or won't pass. A second (standby) browser waits logged in on
+  # the next ready exit: a challenge in the buy browser moves the order there
+  # at once (see watcher/boil_autobuy.py, leave_challenge).
+  order_mode: camoufox
+  browser_profile: data/boil_fox_profile
+  dormant: true
+  ready_exits: 3
   targets:
     - {key: seednet, label: SeedNet, include: [seednet, seed net, 遠傳, 远传], annual_only_month: 28.5, any_cycle_month: 28.5}
     - {key: jpus, label: 日本/美國, include: [日本, japan, 美國, 美国, usa], annual_only_month: 40, any_cycle_month: 29.99, need_balance: true}
@@ -322,6 +336,7 @@ boil_autobuy:
   # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links
   # are dropped); at 09:05 the clearance is renewed and the login checked,
   # then renewed every 20-26 min (random) as usual. The 04:00 IP change falls inside.
+  # (Dormant accounts, A too since 2026-12-19, do nothing at 09:05.)
   quiet_hours: "00:05-09:05"
   # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
   # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10 only

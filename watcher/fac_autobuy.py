@@ -331,12 +331,16 @@ def chrome_executable() -> str:
 class ChromeSession:
     """A plain Chromium on the current DISPLAY, attached over localhost CDP."""
 
-    def __init__(self, executable: str, profile_dir: str, port: int, extra_args: Sequence[str] = ()):
+    def __init__(self, executable: str, profile_dir: str, port: int, extra_args: Sequence[str] = (),
+                 playwright: Any = None):
         self.executable = executable
         self.profile_dir = Path(profile_dir)
         self.port = port
         self.extra_args = list(extra_args)
         self.process: Optional[subprocess.Popen] = None
+        # One Playwright per thread: two browsers driven from one thread share
+        # one (``playwright``, started and stopped by its owner).
+        self._shared = playwright
         self._playwright = None
         self.browser = None
         self.page = None
@@ -384,7 +388,7 @@ class ChromeSession:
             raise RuntimeError("Chromium CDP port did not come up")
         from playwright.sync_api import sync_playwright
 
-        self._playwright = sync_playwright().start()
+        self._playwright = self._shared or sync_playwright().start()
         self.browser = self._playwright.chromium.connect_over_cdp("http://127.0.0.1:%d" % self.port)
         context = self.browser.contexts[0]
         pages = context.pages
@@ -414,7 +418,7 @@ class ChromeSession:
                 except OSError:
                     pass
                 self.process.wait(timeout=10)
-        if self._playwright is not None:
+        if self._playwright is not None and self._shared is None:
             try:
                 self._playwright.stop()
             except Exception:
