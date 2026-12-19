@@ -1107,6 +1107,7 @@ class BoilAutoBuyer:
         self.repair_clicker: Any = None
         self.repair_since = 0.0
         self.repair_reloaded = False
+        self.standby_retry_at = float("-inf")  # monotonic: no new standby before (after a failure)
         self.playwright: Any = None  # shared by the buy and standby browsers (see order_playwright)
         self.stopping = False
         # A one-off test run: a challenge is handled as in a buy.
@@ -2198,25 +2199,25 @@ class BoilAutoBuyer:
                 LOG.info("standby browser on exit %s not needed or not usable now: closed", self.standby_exit.name)
                 self.stop_standby()
             return
-        if self.buy_chrome is None or not self.standby_wanted():
+        if self.buy_chrome is None or not self.standby_wanted() or time.monotonic() < self.standby_retry_at:
             return
         target = self.standby_target()
         if target is None or self.chrome_lock.locked() or self.due_renewal() is not None:
             return
+        self.pace()  # before the browser exists: nothing to tend yet
         profile, port = self.browser_slot(standby=True)
         chrome = self.new_browser(profile, port, target, self.order_playwright())
         chrome.start()
         chrome.page.set_default_timeout(float(self.cfg["browser_step_timeout_seconds"]) * 1000)
-        self.standby, self.standby_exit, self.standby_ok, self.repairing = chrome, target, False, False
         self.buy_thread = threading.current_thread()
         self._cookies_into(chrome, target)
         LOG.info("standby browser started (exit %s)", target.name)
-        self.pace()
         try:
             chrome.page.goto(urljoin(self.base_url, "clientarea.php"), wait_until="domcontentloaded")
         except Exception:
             LOG.warning("standby browser: account page did not open (exit %s)", target.name, exc_info=True)
         self.last_page_at = time.monotonic()
+        self.standby, self.standby_exit, self.standby_ok, self.repairing = chrome, target, False, False
         self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
         self.tend_standby()
 
@@ -2236,15 +2237,19 @@ class BoilAutoBuyer:
             title, text, url = page.title(), page.content(), page.url
         except Exception:  # navigating
             return
+        if not str(url).startswith(self.base_url):
+            return  # not on BOIL yet (about:blank)
         if re.search(r"attention required|access denied|blocked", title, re.I):
             self.stop_standby()
             self.exit_blocked(exit_, "第二个浏览器被拦：%s" % title)
             return
         if text and not browser_challenge(title, url, text):
             if not self.logged_in(text):
-                LOG.warning("standby browser on exit %s is logged out: closed (logged in again first)", exit_.name)
+                LOG.warning("browser on exit %s is logged out: closed (logged in again first; "
+                            "no standby for a minute)", exit_.name)
                 exit_.login_at = None
                 self.stop_standby()
+                self.standby_retry_at = time.monotonic() + 60
                 return
             self._cookies_from(chrome, exit_)
             exit_.stale = False
@@ -2270,6 +2275,7 @@ class BoilAutoBuyer:
             LOG.warning("browser on exit %s did not pass in %.0fs: closed", exit_.name, waited)
             exit_.stale = True
             self.stop_standby()
+            self.standby_retry_at = time.monotonic() + 60
 
     def stop_standby(self) -> None:
         if self.standby is None:

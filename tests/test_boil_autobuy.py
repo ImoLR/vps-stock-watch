@@ -2363,6 +2363,8 @@ class BuyerTest(unittest.TestCase):
 
             def new_browser(profile, port, exit_, playwright=None):
                 chrome = self.fake_browser(profile, ["Just a moment...", "BoilCloud"])
+                chrome.page.url = "about:blank"  # not on BOIL until it opens the account page
+                chrome.page.goto.side_effect = lambda url, **kwargs: setattr(chrome.page, "url", url)
                 started.append((profile, port, exit_.name, chrome))
                 return chrome
 
@@ -2382,6 +2384,22 @@ class BuyerTest(unittest.TestCase):
             buyer.keep_standby()
             self.assertIsNone(buyer.standby)
             chrome.stop.assert_called_once()
+            # One that shows BOIL logged out is closed, its exit logs in again, and
+            # no new standby for a minute (2026-12-19 test: it was reopened every 9 s).
+            dw.stale = False
+            with patch.object(buyer, "new_browser", side_effect=new_browser), \
+                    patch.object(buyer, "order_playwright", return_value=None), \
+                    patch.object(buyer, "due_renewal", return_value=None):
+                buyer.keep_standby()
+                out = started[-1][3]
+                out.page.content = mock.Mock(return_value="<title>BoilCloud</title><form class='login-form'>")
+                out.page.title = mock.Mock(return_value="BoilCloud")
+                buyer.keep_standby()
+                self.assertIsNone(buyer.standby)
+                self.assertIsNone(dw.login_at)
+                dw.login_at = time.monotonic()
+                buyer.keep_standby()
+            self.assertEqual(len(started), 2)
 
     def test_browser_account_stays_on_the_exit_it_moved_to(self):
         with tempfile.TemporaryDirectory() as tmp:
