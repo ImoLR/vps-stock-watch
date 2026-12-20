@@ -336,11 +336,11 @@ boil_autobuy:
     - {name: manian-v6, proxy: "socks5://127.0.0.1:1192", family: ipv6, via: manian}
   # 2026-11-28 (user): no hourly bursts; BOIL's TG post comes with the stock.
   bursts: false
-  # 2026-11-28 (user): no BOIL request overnight (TG still notifies, its links
-  # are dropped); at 09:05 the clearance is renewed and the login checked,
-  # then renewed every 20-26 min (random) as usual. The 04:00 IP change falls inside.
-  # (Dormant accounts, A too since 2026-12-19, do nothing at 09:05.)
-  quiet_hours: "00:05-09:05"
+  # No quiet hours since 2026-12-20 (user): a sale link posted at night (the
+  # New Year SeedNet may come at midnight) is bought like any other. Was
+  # "00:05-09:05" from 2026-11-28 (no BOIL request overnight, TG links dropped).
+  # Every account is dormant anyway, so this costs no requests.
+  quiet_hours: ""
   # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
   # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10 only
   # (AS9919 Taoyuan, the friend's TW sub): node TW-4789 :1092,
@@ -638,10 +638,9 @@ providers:
     # 2026-11-24 (user): only festive-offer (+ TG). Sale plans are always
     # put there, never in the regular Taiwan/Japan/USA groups, so those are
     # not read (watch_groups, the code is kept, was the 3 Taiwan groups).
-    # 2026-11-28 (user): no sale at night, and the TCS SeedNet exit changes
-    # its IP at 04:00 anyway: no request from 00:05 to 09:05 Taiwan time (the
-    # TG relay keeps notifying). Same window as boil_autobuy.
-    quiet_hours: "00:05-09:05"
+    # No quiet hours since 2026-12-20 (user), like boil_autobuy: the probe
+    # group reads festive-offer at night too (was 00:05-09:05 from 2026-11-28).
+    quiet_hours: ""
     feed_every_rounds: 9  # 15 min at 100-s rounds (was 6 at 2.5 min)
     probe_ahead: 2
     feed_start_pid: 528
