@@ -108,13 +108,18 @@ DEFAULTS: Dict[str, Any] = {
     # product name + description (not the group heading: every Taiwan
     # heading lists "HiNet/SeedNet/Kbro"). Caps are USD per month: one for
     # annual-only plans, one for plans that also sell shorter cycles.
-    # ``sale_annual_any_price``: an annual-only plan in a sale group has no
-    # cap at all (only the balance limits it); ``cycles``: only these cycles
-    # count; ``static_ok``: a card naming these words (and none of the
-    # target's other words) needs no dynamic IPv4. See plan_cycles / match_target.
+    # ``sale_annual_any_price``: an annual-only plan in a sale (see is_sale)
+    # has no cap at all (only the balance limits it); ``regular_month``
+    # (Mbps -> regular USD a month) with ``regular_ratio``: the caps are that
+    # share of the plan's regular price, by its bandwidth (see priced_target;
+    # the two caps above are then for the smallest one); ``cycles``: only
+    # these cycles count; ``static_ok``: a card naming these words (and none
+    # of the target's other words) needs no dynamic IPv4. See plan_cycles /
+    # match_target.
     "targets": [
         {"key": "seednet", "label": "SeedNet", "include": ["seednet", "seed net", "遠傳", "远传"],
-         "annual_only_month": 29.99, "any_cycle_month": 29.99, "sale_annual_any_price": True},
+         "annual_only_month": 28.5, "any_cycle_month": 28.5, "sale_annual_any_price": True,
+         "regular_month": {300: 38.0}, "regular_ratio": 0.75},
         # Second choice: only when the balance pays it in full, so it never
         # leaves an invoice that would eat SeedNet's money.
         {"key": "jpus", "label": "日本/美國", "include": ["日本", "japan", "美國", "美国", "usa"],
@@ -138,6 +143,17 @@ DEFAULTS: Dict[str, Any] = {
     "hostname": "boilvps",
     # Sale groups worth watching without a target word in the post.
     "sale_groups": ["festive-offer"],
+    # A product is also a sale one (is_sale) when the post that brought its
+    # link, or its own name / description, says one of these (user,
+    # 2026-12-20: BOIL's Christmas / New Year / zodiac sales are announced
+    # on TG; zodiac albums say 每人限購). Not 優惠 / 補貨: regular restocks.
+    "sale_event_words": [
+        "聖誕", "圣诞", "christmas", "xmas", "跨年", "元旦", "新年", "新春", "春節", "春节", "過年", "过年",
+        "節日", "节日", "活動", "活动", "限定", "限量", "限購", "限购", "抽獎", "抽奖", "週年", "周年",
+        "黑五", "black friday", "festive", "專輯", "专辑",
+        "鼠年", "牛年", "虎年", "兔年", "龍年", "龙年", "蛇年", "馬年", "马年", "羊年", "猴年",
+        "雞年", "鸡年", "狗年", "豬年", "猪年",
+    ],
     # A target sale post with a sale word but no store link arms these.
     "default_urls": ["https://cloud.boil.network/store/festive-offer"],
     # Promo codes from BOIL (channel or staff) are kept this long.
@@ -658,6 +674,57 @@ def month_cap(target: Dict[str, Any], key: str) -> float:
     return float("inf") if value is None else float(value)
 
 
+# "300Mbps", "1 Gbps", "500M"; not "2G 內存" (RAM) or "37.5 MB/s".
+BANDWIDTH = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([MG])bps|(M)(?![A-Za-z]))", re.I)
+
+
+def bandwidth_mbps(*texts: str) -> Optional[float]:
+    """The plan's bandwidth in Mbps, from the first text that names one
+    (the name before the description)."""
+    for text in texts:
+        match = BANDWIDTH.search(text or "")
+        if match:
+            return float(match.group(1)) * (1000 if (match.group(2) or "").upper() == "G" else 1)
+    return None
+
+
+def regular_month(target: Dict[str, Any], mbps: Optional[float]) -> Optional[float]:
+    """The regular price a month for ``mbps`` (user, 2026-12-20): from the
+    target's ``regular_month`` table; a bandwidth not in it is scaled from
+    the nearest one (500M from SeedNet 300M $38: ~$63.3); unknown -> the
+    smallest. None without a table."""
+    table = {float(k): float(v) for k, v in (target.get("regular_month") or {}).items()}
+    if not table:
+        return None
+    if mbps is None or mbps <= 0:
+        return table[min(table)]
+    if mbps in table:
+        return table[mbps]
+    near = min(table, key=lambda value: (abs(value - mbps), value))
+    return table[near] * mbps / near
+
+
+def priced_target(target: Dict[str, Any], name: str, description: str) -> Dict[str, Any]:
+    """``target`` with its caps set to ``regular_ratio`` (0.75) of this
+    plan's regular price (and ``regular`` / ``mbps`` for the messages)."""
+    mbps = bandwidth_mbps(name, description)
+    regular = regular_month(target, mbps)
+    if regular is None:
+        return target
+    cap = round(regular * float(target.get("regular_ratio", 0.75)), 2)
+    return dict(target, annual_only_month=cap, any_cycle_month=cap, regular=round(regular, 2), mbps=mbps)
+
+
+def card_order(card: Any) -> Tuple[float, float, bool]:
+    """Among one target's cards: smaller bandwidth first, then the cheaper
+    listed price a month, then annual (user, 2026-12-20)."""
+    description = str(card.metadata.get("description") or "")
+    mbps = bandwidth_mbps(card.name, description)
+    price = parse_usd(card.price)
+    per_month = price / CYCLE_MONTHS.get(str(card.billing_cycle), 1) if price is not None else float("inf")
+    return (mbps if mbps is not None else float("inf"), per_month, card.billing_cycle != "annually")
+
+
 def target_words(cfg: Dict[str, Any]) -> List[str]:
     return [str(word) for target in cfg["targets"] for word in target["include"]]
 
@@ -1113,6 +1180,7 @@ class BoilAutoBuyer:
         self.sold_out = False
         # Targets the sale being bought sells (None: not read yet); see reserve_for.
         self.sale_keys: Optional[set] = None
+        self.sale_texts: List[str] = []  # the posts that armed the link being tried (see is_sale)
         # Buying in a browser (order_mode: browser): its Chromium, the exit it
         # goes out through, and the thread it belongs to (Playwright's sync
         # API is per thread).
@@ -1145,13 +1213,18 @@ class BoilAutoBuyer:
             "%s %s" % (self.site_label(), " / ".join(str(t["label"]) for t in self.targets)),
             "各买一台（每个账号）：%s；有官方优惠码就用，余额付款" % "；".join(
                 "%s 任意周期挑今日总价最便宜的，不看动态 IP / NAT，余额要全额付清" % t["label"] if t.get("by_total")
-                else "%s %s（非 NAT/CGNAT/盲盒）%s只有年付 ≤ $%g/月、%s ≤ $%g/月"
+                else "%s %s（非 NAT/CGNAT/盲盒）%s%s"
                 % (t["label"],
                    "动态 IPv4" + ("（%s 可静态）" % "/".join(t["static_ok"][:1]) if t.get("static_ok") else ""),
-                   "活动页只有年付不限价（余额付得清就买），其他" if t.get("sale_annual_any_price") else "",
-                   t["annual_only_month"],
-                   "多周期（只看%s）" % "/".join(t["cycles"]) if t.get("cycles") else "多周期",
-                   t["any_cycle_month"])
+                   "活动机只有年付不限价（余额付得清就买），其他" if t.get("sale_annual_any_price") else "",
+                   "折合每月 ≤ 同带宽正价的 %g%%（%s）" % (
+                       float(t.get("regular_ratio", 0.75)) * 100,
+                       "、".join("%gM $%g" % (float(k), float(v)) for k, v in t["regular_month"].items()))
+                   if t.get("regular_month") else
+                   "只有年付 ≤ $%g/月、%s ≤ $%g/月" % (
+                       t["annual_only_month"],
+                       "多周期（只看%s）" % "/".join(t["cycles"]) if t.get("cycles") else "多周期",
+                       t["any_cycle_month"]))
                 for t in self.targets),
             float(cfg["fast_poll_seconds"]),
         )
@@ -2601,6 +2674,10 @@ class BoilAutoBuyer:
             limit = ("折合每月要 ≤ $%g" % cap if cap != float("inf")
                      else "不限价，余额付得清就买" if rule == SALE_ANNUAL_ONLY
                      else "今日总价要 ≤ $%g" % self.max_total)
+            if target.get("regular") and cap != float("inf"):
+                limit += "（%s正价约 $%g/月 的 %g%%）" % (
+                    "%gM " % target["mbps"] if target.get("mbps") else "",
+                    target["regular"], float(target.get("regular_ratio", 0.75)) * 100)
             self.notify(
                 "💸 <b>BOIL 抢购：%s 价格不符，没有下单</b>\n%s · %s：%s\n%s\n%s"
                 % (html.escape(name), html.escape(target["label"]), rule, limit, html.escape(why),
@@ -2663,7 +2740,8 @@ class BoilAutoBuyer:
             self.empty_cart()
             return self.order_failed(pid, name, info["why"] or "页面没有付款周期选项", final=True)
         codes = self.active_codes()
-        sale = self.in_sale_group(pid, referer)
+        sale = self.is_sale(pid, referer, info)
+        target = priced_target(target, info["name"], info["description"])
         rule, cap, ranked = plan_cycles(info["cycles"], target, self.short_cycles, bool(codes), sale)
         if codes:
             # A code taking off more than two thirds is not worth the requests.
@@ -2725,9 +2803,11 @@ class BoilAutoBuyer:
                 self.ensure_login()
                 return OrderResult.WAIT
             per_month = total / CYCLE_MONTHS.get(cycle, 1)
-            # max_total holds everything but a sale's annual-only SeedNet,
-            # which only the balance limits (user, 2026-12-20).
-            over_total = rule != SALE_ANNUAL_ONLY and total > self.max_total + 0.005
+            # max_total holds Japan/USA and the box, not SeedNet: a sale's
+            # annual-only one or one within 75% of its regular price (a 500M
+            # annual can top $480) is limited by the balance only (user, 2026-12-20).
+            over_total = (rule != SALE_ANNUAL_ONLY and not target.get("regular")
+                          and total > self.max_total + 0.005)
             if (per_month > cap + 0.005 and not self.force_cycle) or over_total:
                 misses.append("%s：今日总价 $%.2f，折合每月 $%.2f" % (label, total, per_month))
                 self.empty_cart()
@@ -2782,7 +2862,7 @@ class BoilAutoBuyer:
     def in_sale_group(self, pid: str, referer: Optional[str]) -> bool:
         """Whether the product is sold in a sale group (festive-offer): its
         store link or the group page it was opened from says so. A bare PID
-        says nothing: not a sale for the rules."""
+        says nothing."""
         for url in (pid, referer or ""):
             kind, value = classify_url(url, self.base_url)
             if kind == "product":
@@ -2790,6 +2870,17 @@ class BoilAutoBuyer:
             if kind == "group":
                 return value in self.cfg["sale_groups"]
         return False
+
+    def is_sale(self, pid: str, referer: Optional[str], info: Dict[str, Any]) -> bool:
+        """A sale product (user, 2026-12-20): in a sale group, or the post
+        that brought its link (BOIL's channel / staff only) or its own name /
+        description names a sale (sale_event_words: 聖誕, 跨年, 元旦, 羊年,
+        每人限購 ...)."""
+        if self.in_sale_group(pid, referer):
+            return True
+        words = self.cfg["sale_event_words"]
+        return any(mentions(text, words) for text in list(self.sale_texts) + [
+            "%s %s" % (info.get("name") or "", info.get("description") or "")])
 
     def reserve_for(self, target: Dict[str, Any], total: float, balance: Optional[float],
                     pid: str, referer: Optional[str]) -> float:
@@ -3163,6 +3254,8 @@ class BoilAutoBuyer:
                 monitor_only: bool = False) -> str:
         self.pick_exit()
         self.sale_keys = None
+        # The posts that armed this link: a sale word in them makes it a sale (is_sale).
+        self.sale_texts = list((self.armed.get(url) or {}).get("texts") or [])
         kind, value = classify_url(url, self.base_url)
         if kind == "group" and value:
             # Refresh line: read the group logged out.
@@ -3176,8 +3269,9 @@ class BoilAutoBuyer:
             for card in cards:
                 target = match_target("%s %s" % (card.name, card.metadata.get("description") or ""), self.cfg)
                 if target is not None and target["key"] not in self.done:
-                    # Targets in config order; annual cards (likely annual-only) first.
-                    matching.append(((order[target["key"]], card.billing_cycle != "annually"), card))
+                    # Targets in config order; then the smaller bandwidth, the
+                    # lower price, annual cards (likely annual-only) first.
+                    matching.append(((order[target["key"]],) + card_order(card), card))
             matching = [card for _, card in sorted(matching, key=lambda item: item[0])]
             # Every target this sale sells, in stock or not (see reserve_for).
             self.sale_keys = {found["key"] for found in (
