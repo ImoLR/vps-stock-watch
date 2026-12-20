@@ -108,13 +108,18 @@ DEFAULTS: Dict[str, Any] = {
     # product name + description (not the group heading: every Taiwan
     # heading lists "HiNet/SeedNet/Kbro"). Caps are USD per month: one for
     # annual-only plans, one for plans that also sell shorter cycles.
+    # ``sale_annual_any_price``: an annual-only plan in a sale group has no
+    # cap at all (only the balance limits it); ``cycles``: only these cycles
+    # count; ``static_ok``: a card naming these words (and none of the
+    # target's other words) needs no dynamic IPv4. See plan_cycles / match_target.
     "targets": [
         {"key": "seednet", "label": "SeedNet", "include": ["seednet", "seed net", "遠傳", "远传"],
-         "annual_only_month": 28.5, "any_cycle_month": 28.5},
+         "annual_only_month": 29.99, "any_cycle_month": 29.99, "sale_annual_any_price": True},
         # Second choice: only when the balance pays it in full, so it never
         # leaves an invoice that would eat SeedNet's money.
         {"key": "jpus", "label": "日本/美國", "include": ["日本", "japan", "美國", "美国", "usa"],
-         "annual_only_month": 40.0, "any_cycle_month": 29.99, "need_balance": True},
+         "annual_only_month": 40.0, "any_cycle_month": 40.0, "cycles": ["quarterly", "semiannually", "annually"],
+         "static_ok": ["美國", "美国", "usa"], "need_balance": True},
     ],
     # The IPv4 must be dynamic (user, 2026-11-24; BOIL: whatever doesn't say
     # 動態 is static): a dynamic word about IPv4 or a plain "IP", and no
@@ -344,6 +349,8 @@ UA = (
     "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 )
 CYCLE_MONTHS = {"monthly": 1, "quarterly": 3, "semiannually": 6, "annually": 12, "biennially": 24, "triennially": 36}
+# plan_cycles' rule for an annual-only plan in a sale group with no price cap.
+SALE_ANNUAL_ONLY = "活动只有年付"
 # "優惠碼：XMAS2026", "promo code BF50" ... (Telegram raw text, no markup).
 PROMO = re.compile(
     r"(?:優惠碼|优惠码|折扣碼|折扣码|優惠代碼|优惠代码|促銷代碼|促销代码|促銷碼|促销码|promo\s*code|coupon(?:\s*code)?)"
@@ -619,14 +626,24 @@ def target_named(text: str, target: Dict[str, Any], cfg: Dict[str, Any]) -> bool
     return text_matches(text, target["include"], target.get("name_exclude", cfg["name_exclude"]))
 
 
+def static_ok(text: str, target: Dict[str, Any]) -> bool:
+    """The card is one whose IPv4 may be static (user, 2026-12-20: a USA
+    machine may be static, never NAT; a Japanese one must be dynamic): it
+    names a ``static_ok`` word and none of the target's other words."""
+    words = [str(word) for word in target.get("static_ok") or []]
+    others = [str(word) for word in target["include"] if word not in words]
+    return bool(words) and mentions(text, words) and not mentions(text, others)
+
+
 def match_target(text: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The first target whose words ``text`` names, if it is clean and its
-    IPv4 is dynamic (unless the target says ``ipv4_rule: false``)."""
+    IPv4 is dynamic (unless the target says ``ipv4_rule: false``, or the
+    card is a ``static_ok`` one)."""
     dynamic = None
     for target in cfg["targets"]:
         if not target_named(text, target, cfg):
             continue
-        if cfg.get("ipv4_rule", True) and target.get("ipv4_rule", True):
+        if cfg.get("ipv4_rule", True) and target.get("ipv4_rule", True) and not static_ok(text, target):
             if dynamic is None:
                 dynamic = ipv4_dynamic(text, cfg["require_words"], cfg["static_words"])
             if not dynamic:
@@ -657,20 +674,29 @@ def cycle_prices(cycles: Dict[str, str]) -> Dict[str, float]:
 
 
 def plan_cycles(cycles: Dict[str, str], target: Dict[str, Any], short_cycles: Iterable[str],
-                promo: bool) -> Tuple[str, float, List[Tuple[str, float]]]:
+                promo: bool, sale: bool = False) -> Tuple[str, float, List[Tuple[str, float]]]:
     """(rule, cap per month, [(cycle, listed per month)] worth trying, cheapest first).
 
     Annual-only (annually and no short cycle): only annually, at the
-    annual-only cap. Otherwise any cycle at the other cap, cheapest per month
-    first (a tie goes to the longer cycle). Without a promo code a cycle
-    whose listed price is over the cap is not tried. ``by_total`` (the blind
-    box): any cycle, cheapest total first.
+    annual-only cap; in a sale group (``sale``) a ``sale_annual_any_price``
+    target has no cap (user, 2026-12-20: a festive annual-only SeedNet is
+    bought at any price the balance pays). Otherwise any cycle at the other
+    cap, cheapest per month first (a tie goes to the longer cycle); a target
+    with ``cycles`` only tries those (Japan/USA: quarterly or longer).
+    Without a promo code a cycle whose listed price is over the cap is not
+    tried. ``by_total`` (the blind box): any cycle, cheapest total first.
     """
     prices = cycle_prices(cycles)
+    if target.get("cycles"):
+        prices = {value: price for value, price in prices.items() if value in target["cycles"]}
     if target.get("by_total"):
         rule, cap, pool = "任意周期", month_cap(target, "any_cycle_month"), list(prices)
     elif "annually" in prices and not any(value in cycles for value in short_cycles):
-        rule, cap, pool = "只有年付", month_cap(target, "annual_only_month"), ["annually"]
+        if sale and target.get("sale_annual_any_price"):
+            rule, cap = SALE_ANNUAL_ONLY, float("inf")
+        else:
+            rule, cap = "只有年付", month_cap(target, "annual_only_month")
+        pool = ["annually"]
     else:
         rule, cap, pool = "多周期", month_cap(target, "any_cycle_month"), list(prices)
     if target.get("by_total"):
@@ -1119,8 +1145,13 @@ class BoilAutoBuyer:
             "%s %s" % (self.site_label(), " / ".join(str(t["label"]) for t in self.targets)),
             "各买一台（每个账号）：%s；有官方优惠码就用，余额付款" % "；".join(
                 "%s 任意周期挑今日总价最便宜的，不看动态 IP / NAT，余额要全额付清" % t["label"] if t.get("by_total")
-                else "%s 动态 IPv4（非 NAT/CGNAT/盲盒）只有年付 ≤ $%g/月、多周期 ≤ $%g/月"
-                % (t["label"], t["annual_only_month"], t["any_cycle_month"])
+                else "%s %s（非 NAT/CGNAT/盲盒）%s只有年付 ≤ $%g/月、%s ≤ $%g/月"
+                % (t["label"],
+                   "动态 IPv4" + ("（%s 可静态）" % "/".join(t["static_ok"][:1]) if t.get("static_ok") else ""),
+                   "活动页只有年付不限价（余额付得清就买），其他" if t.get("sale_annual_any_price") else "",
+                   t["annual_only_month"],
+                   "多周期（只看%s）" % "/".join(t["cycles"]) if t.get("cycles") else "多周期",
+                   t["any_cycle_month"])
                 for t in self.targets),
             float(cfg["fast_poll_seconds"]),
         )
@@ -2568,6 +2599,7 @@ class BoilAutoBuyer:
         if not quiet and key not in self.notified:
             self.notified.add(key)
             limit = ("折合每月要 ≤ $%g" % cap if cap != float("inf")
+                     else "不限价，余额付得清就买" if rule == SALE_ANNUAL_ONLY
                      else "今日总价要 ≤ $%g" % self.max_total)
             self.notify(
                 "💸 <b>BOIL 抢购：%s 价格不符，没有下单</b>\n%s · %s：%s\n%s\n%s"
@@ -2631,14 +2663,15 @@ class BoilAutoBuyer:
             self.empty_cart()
             return self.order_failed(pid, name, info["why"] or "页面没有付款周期选项", final=True)
         codes = self.active_codes()
-        rule, cap, ranked = plan_cycles(info["cycles"], target, self.short_cycles, bool(codes))
+        sale = self.in_sale_group(pid, referer)
+        rule, cap, ranked = plan_cycles(info["cycles"], target, self.short_cycles, bool(codes), sale)
         if codes:
             # A code taking off more than two thirds is not worth the requests.
             ranked = [item for item in ranked if item[1] <= 3 * cap]
         if self.force_cycle:
             ranked = [(self.force_cycle, 0.0)] if self.force_cycle in info["cycles"] else []
         if not ranked:
-            cheapest = plan_cycles(info["cycles"], target, self.short_cycles, True)[2]
+            cheapest = plan_cycles(info["cycles"], target, self.short_cycles, True, sale)[2]
             why = ("最便宜：%s，折合每月 $%.2f" % (info["cycles"][cheapest[0][0]], cheapest[0][1])
                    if cheapest else "没有可选的周期（%s）" % "、".join(info["cycles"].values()))
             return self.miss(pid, name, target, rule, cap, why, quiet)
@@ -2692,7 +2725,10 @@ class BoilAutoBuyer:
                 self.ensure_login()
                 return OrderResult.WAIT
             per_month = total / CYCLE_MONTHS.get(cycle, 1)
-            if (per_month > cap + 0.005 and not self.force_cycle) or total > self.max_total + 0.005:
+            # max_total holds everything but a sale's annual-only SeedNet,
+            # which only the balance limits (user, 2026-12-20).
+            over_total = rule != SALE_ANNUAL_ONLY and total > self.max_total + 0.005
+            if (per_month > cap + 0.005 and not self.force_cycle) or over_total:
                 misses.append("%s：今日总价 $%.2f，折合每月 $%.2f" % (label, total, per_month))
                 self.empty_cart()
                 continue
@@ -2742,6 +2778,18 @@ class BoilAutoBuyer:
                 return OrderResult.WAIT
             return self.checkout(pid, name, label, form, total, balance, target)
         return self.miss(pid, name, target, rule, cap, "；".join(misses) or "周期选不上", quiet)
+
+    def in_sale_group(self, pid: str, referer: Optional[str]) -> bool:
+        """Whether the product is sold in a sale group (festive-offer): its
+        store link or the group page it was opened from says so. A bare PID
+        says nothing: not a sale for the rules."""
+        for url in (pid, referer or ""):
+            kind, value = classify_url(url, self.base_url)
+            if kind == "product":
+                return urlparse(str(value)).path.strip("/").split("/")[1] in self.cfg["sale_groups"]
+            if kind == "group":
+                return value in self.cfg["sale_groups"]
+        return False
 
     def reserve_for(self, target: Dict[str, Any], total: float, balance: Optional[float],
                     pid: str, referer: Optional[str]) -> float:
@@ -2964,9 +3012,12 @@ class BoilAutoBuyer:
         self.notify(
             "💳 <b>BOIL 付款成功（余额）</b>\n%s\n账单 #%s：已付款，$%.2f\n%s\n"
             "BOIL 要看付款时的库存：收到 BOIL 的确认邮件、机器开通，才算真正抢到。程序会在 %s 分钟后查订单状态；"
-            "BOIL 退款或取消的话会自动继续抢。"
+            "BOIL 退款或取消的话会自动继续抢。%s"
             % (title, result["invoice"], float(result["total"]), html.escape(str(result["invoice_url"])),
-               "、".join(str(m) for m in CONFIRM_CHECK_MINUTES))
+               "、".join(str(m) for m in CONFIRM_CHECK_MINUTES),
+               # The user tops up after a sale, not before (user, 2026-12-20).
+               "\n💰 付款后余额约 $%.2f，下次活动前记得充值。" % (float(result["balance_before"]) - float(result["total"]))
+               if result.get("balance_before") is not None else "\n💰 下次活动前记得看一下余额、充值。")
         )
         left = [t["label"] for t in self.targets if t["key"] not in self.done]
         if left:

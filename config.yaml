@@ -247,13 +247,16 @@ dmit_autobuy:
 #    either word about IPv6 doesn't count ("IPv6 /64（SLAAC・動態）" alone is
 #    not enough, "動態 IPv4・靜態 IPv6" is fine, "靜態IPv4・動態IPv6" is not);
 #    no NAT/CGNAT or blind box;
-#  - SeedNet: annual-only plan <= $28.5/month, or a plan with monthly/
-#    quarterly/annual cycles whose cheapest cycle is <= $28.5/month;
-#  - Japan/USA: annual-only <= $40/month, or several cycles < $30/month
-#    (29.99), likely only with a promo code; SeedNet comes first (cards in
-#    config order) and Japan/USA is bought only if the balance pays it in
-#    full (need_balance), so it never leaves an invoice that eats SeedNet's
-#    money;
+#  - SeedNet (2026-12-20): an annual-only plan in the sale group
+#    (festive-offer: 羊年, Christmas, New Year ...) at ANY price the balance
+#    pays (sale_annual_any_price; max_total doesn't hold it); a plan with
+#    several cycles (or annual-only outside a sale) < $30/month (29.99);
+#  - Japan/USA (2026-12-20): quarterly, semiannual or annual (monthly is
+#    not looked at), <= $40/month; Japan must be dynamic, a USA machine may
+#    be static (static_ok) but never NAT/CGNAT. A: SeedNet first (cards in
+#    config order) and Japan/USA only if the balance pays it in full
+#    (need_balance), so it never leaves an invoice that eats SeedNet's
+#    money; B: the other way round (accounts.b.targets);
 #  - per month = today's total (price + setup fee, after a promo code) /
 #    the cycle's months; the cheapest cycle per month is bought;
 #  - promo codes posted on BOIL's channel or by staff are used (14 days);
@@ -286,8 +289,8 @@ boil_autobuy:
   dormant: true
   ready_exits: 3
   targets:
-    - {key: seednet, label: SeedNet, include: [seednet, seed net, 遠傳, 远传], annual_only_month: 28.5, any_cycle_month: 28.5}
-    - {key: jpus, label: 日本/美國, include: [日本, japan, 美國, 美国, usa], annual_only_month: 40, any_cycle_month: 29.99, need_balance: true}
+    - {key: seednet, label: SeedNet, include: [seednet, seed net, 遠傳, 远传], annual_only_month: 29.99, any_cycle_month: 29.99, sale_annual_any_price: true}
+    - {key: jpus, label: 日本/美國, include: [日本, japan, 美國, 美国, usa], annual_only_month: 40, any_cycle_month: 40, cycles: [quarterly, semiannually, annually], static_ok: [美國, 美国, usa], need_balance: true}
     # The lottery blind box (user, 2026-12-11; Black Friday's "2026年黑五盲盒",
     # PID 553, $111 月繳): one per account (每人限購一份), no dynamic-IP / NAT
     # rule and no price cap (it may not stay $111); any cycle, cheapest total
@@ -347,6 +350,14 @@ boil_autobuy:
   accounts:
     b:
       label: B号
+      # B goes for Japan/USA first, then SeedNet (user, 2026-12-20; A is the
+      # other way round). Same rules as A's targets; Japan/USA comes first so
+      # it keeps nothing back for SeedNet, and SeedNet keeps nothing back for
+      # Japan/USA (a sold-out or missing Japan/USA card leaves B to SeedNet).
+      targets:
+        - {key: jpus, label: 日本/美國, include: [日本, japan, 美國, 美国, usa], annual_only_month: 40, any_cycle_month: 40, cycles: [quarterly, semiannually, annually], static_ok: [美國, 美国, usa]}
+        - {key: seednet, label: SeedNet, include: [seednet, seed net, 遠傳, 远传], annual_only_month: 29.99, any_cycle_month: 29.99, sale_annual_any_price: true}
+        - {key: luckybox, label: 盲盒, include: [盲盒, lucky box, luckybox, 福袋], name_exclude: [], ipv4_rule: false, by_total: true, need_balance: true}
       account_file: data/boil_b_account.env
       cookie_file: data/boil_b_cookies.json
       marker_file: data/boil_b_autobuy_done.json

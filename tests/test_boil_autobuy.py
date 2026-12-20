@@ -115,10 +115,15 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(key("2區 - SoftBank 1000Mbps VPS 東京練馬・日本 動態 IP・支援自主更換"), "jpus")
         self.assertEqual(key("1區 - NTT/docomo 5G Mobile VPS 東京・日本 動態 IP 位址"), "jpus")
         self.assertIsNone(key("3區 - JCOM 1000Mbps VPS 東京練馬・日本 動態 IP 位址「CGNAT」"))
-        self.assertIsNone(key("1區 - 靜態 ATT 500Mbps VPS 加州・美國 靜態IPv4・動態IPv6"))
         self.assertIsNone(key("2區 - SoftBank 100Mbps VPS 東京練馬・日本 1TB 流量"))  # no 動態
         self.assertEqual(key("2027 羊年 Comcast 1000Mbps 加州・美國 動態 IP"), "jpus")
         self.assertIsNone(key("3區 - 靜態 BIGLOBE 1000Mbps VPS 日本 靜態 IP 位址「MAP-E」"))
+        # USA may be static (user, 2026-12-20), never NAT; Japan stays dynamic-only.
+        self.assertEqual(key("1區 - 靜態 ATT 500Mbps VPS 加州・美國 靜態IPv4・動態IPv6"), "jpus")
+        self.assertEqual(key("Spectrum 1000Mbps VPS 洛杉磯・美國 1TB 流量"), "jpus")
+        self.assertIsNone(key("1區NAT - Comcast 1000Mbps 加州・美國 靜態 IP"))
+        self.assertIsNone(key("AT&T 500Mbps 美國 動態 IP「CGNAT」"))
+        self.assertIsNone(key("SoftBank 日本・美國 雙線 靜態 IP"))  # names Japan too: must be dynamic
 
     def test_ipv4_must_be_dynamic(self):
         def ok(text):
@@ -147,22 +152,32 @@ class HelperTest(unittest.TestCase):
         seednet, jpus = CFG["targets"]
         short = CFG["short_cycles"]
         annual_only = {"annually": "$288.00 USD 年繳 + $3.00 USD 設定費"}
-        self.assertEqual(ba.plan_cycles(annual_only, seednet, short, False), ("只有年付", 28.5, [("annually", 291 / 12)]))
-        self.assertEqual(ba.plan_cycles({"annually": "$348.00 USD 年繳"}, seednet, short, False)[2], [])
-        # Japan annual-only: up to $40 a month.
+        self.assertEqual(ba.plan_cycles(annual_only, seednet, short, False), ("只有年付", 29.99, [("annually", 291 / 12)]))
+        self.assertEqual(ba.plan_cycles({"annually": "$360.00 USD 年繳"}, seednet, short, False)[2], [])
+        # A sale's annual-only SeedNet: any price (user, 2026-12-20).
+        self.assertEqual(ba.plan_cycles({"annually": "$888.00 USD 年繳"}, seednet, short, False, sale=True),
+                         (ba.SALE_ANNUAL_ONLY, float("inf"), [("annually", 74.0)]))
+        # Japan annual-only: up to $40 a month, in a sale too.
         self.assertEqual(ba.plan_cycles({"annually": "$468.00 USD 年繳"}, jpus, short, False)[2], [("annually", 39.0)])
+        self.assertEqual(ba.plan_cycles({"annually": "$498.00 USD 年繳"}, jpus, short, False, sale=True)[1:], (40.0, []))
         # Several cycles: cheapest per month first, over-cap ones left out ...
         regular = {"monthly": "$38.00 USD 月繳", "quarterly": "$108.00 USD 季繳",
                    "semiannually": "$-1.00 USD", "annually": "$428.00 USD 年繳"}
-        self.assertEqual(ba.plan_cycles(regular, seednet, short, False), ("多周期", 28.5, []))
-        mixed = {"monthly": "$28.00 USD 月繳", "annually": "$288.00 USD 年繳"}
+        self.assertEqual(ba.plan_cycles(regular, seednet, short, False), ("多周期", 29.99, []))
+        self.assertEqual(ba.plan_cycles(regular, seednet, short, False, sale=True), ("多周期", 29.99, []))
+        mixed = {"monthly": "$29.50 USD 月繳", "annually": "$288.00 USD 年繳"}
         self.assertEqual([c for c, _ in ba.plan_cycles(mixed, seednet, short, False)[2]], ["annually", "monthly"])
+        self.assertEqual(ba.plan_cycles({"monthly": "$30.00 USD 月繳"}, seednet, short, False)[2], [])
         # ... unless a promo code may bring them down.
         self.assertEqual([c for c, _ in ba.plan_cycles(regular, seednet, short, True)[2]],
                          ["annually", "quarterly", "monthly"])
-        # Japan with several cycles: under $30 a month.
-        self.assertEqual(ba.plan_cycles({"monthly": "$30.00 USD 月繳"}, jpus, short, False)[2], [])
-        self.assertEqual(ba.plan_cycles({"monthly": "$29.00 USD 月繳"}, jpus, short, False)[2], [("monthly", 29.0)])
+        # Japan/USA: quarterly or longer at <= $40 a month; monthly is not looked at.
+        self.assertEqual(ba.plan_cycles({"monthly": "$29.00 USD 月繳"}, jpus, short, False)[2], [])
+        self.assertEqual(ba.plan_cycles({"monthly": "$9.00 USD 月繳", "quarterly": "$120.00 USD 季繳"}, jpus, short, False),
+                         ("多周期", 40.0, [("quarterly", 40.0)]))
+        self.assertEqual(ba.plan_cycles({"monthly": "$9.00 USD 月繳", "quarterly": "$121.00 USD 季繳"}, jpus, short, False)[2], [])
+        both = {"quarterly": "$114.00 USD 季繳", "annually": "$420.00 USD 年繳"}
+        self.assertEqual(ba.plan_cycles(both, jpus, short, False)[2], [("annually", 35.0), ("quarterly", 38.0)])
 
     def test_lottery_box_target(self):
         box = {"key": "luckybox", "label": "盲盒", "include": ["盲盒", "lucky box", "luckybox", "福袋"],
@@ -503,8 +518,8 @@ class BuyerTest(unittest.TestCase):
             self.assertNotIn("600", buyer.price_dropped)
             buyer.order("600")
             self.assertEqual(len(buyer.sent), 1)  # told once
-            # Topped up enough to pay it and still keep SeedNet's $342.
-            site.checkout = checkout_page(total="$468.00 USD", balance="$810.00 USD")
+            # Topped up enough to pay it and still keep SeedNet's $360.
+            site.checkout = checkout_page(total="$468.00 USD", balance="$830.00 USD")
             self.assertEqual(buyer.order("600"), ba.OrderResult.BOUGHT)
 
     def test_short_balance_places_no_order(self):
@@ -526,11 +541,11 @@ class BuyerTest(unittest.TestCase):
                             checkout=checkout_page(total="$111.00 USD", balance="$400.00 USD"))
             buyer = self.buyer(tmp, site)
             buyer.targets = buyer.cfg["targets"] = list(buyer.targets) + [box]
-            # $400 - $111 < SeedNet's $342: no order, stays armed.
+            # $400 - $111 < SeedNet's $360: no order, stays armed.
             self.assertEqual(buyer.order("700"), ba.OrderResult.WAIT)
             self.assertIsNone(site.posted_checkout)
-            self.assertIn("盲盒要余额全额付清，而且付完还要留 $342 给 SeedNet", buyer.sent[0])
-            site.checkout = checkout_page(total="$111.00 USD", balance="$460.00 USD")
+            self.assertIn("盲盒要余额全额付清，而且付完还要留 $360 给 SeedNet", buyer.sent[0])
+            site.checkout = checkout_page(total="$111.00 USD", balance="$480.00 USD")
             self.assertEqual(buyer.order("700"), ba.OrderResult.BOUGHT)
             self.assertEqual(site.configured[-1], "monthly")  # cheapest total
             self.assertIn("luckybox", buyer.done)
@@ -1598,21 +1613,21 @@ class BuyerTest(unittest.TestCase):
             buyer = self.buyer(tmp, FakeSite())
             with patch.object(buyer, "balance", return_value=100.0):
                 buyer.presale_started("540", "2027 羊年 SeedNet", BASE + "store/festive-offer")
-            self.assertIn("余额 $100.00，不够年付上限 $342", buyer.sent[0])
+            self.assertIn("余额 $100.00，不够年付上限 $360", buyer.sent[0])
             with patch.object(buyer, "balance", return_value=600.0):
                 buyer.presale_started("541", "2027 羊年 SeedNet B", BASE + "store/festive-offer")
             self.assertNotIn("余额", buyer.sent[1])
 
     def test_japan_leaves_seednet_its_money(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # $480 Japan annual with $600: SeedNet ($342 cap) could no longer be paid.
+            # $468 Japan annual with $600: SeedNet ($360 cap) could no longer be paid.
             site = FakeSite(name="2區 - SoftBank 1000Mbps VPS", desc="東京練馬・日本 動態 IP",
                             cycles=[("annually", "$468.00 USD 年繳")],
                             checkout=checkout_page(total="$468.00 USD", balance="$600.00 USD"))
             buyer = self.buyer(tmp, site)
             self.assertEqual(buyer.order("311"), ba.OrderResult.WAIT)
             self.assertIsNone(site.posted_checkout)
-            self.assertIn("留 $342 给 SeedNet", buyer.sent[0])
+            self.assertIn("留 $360 给 SeedNet", buyer.sent[0])
             # SeedNet bought: Japan may use the balance.
             buyer.done["seednet"] = {"product": "SeedNet"}
             buyer.notified.clear()
@@ -1899,14 +1914,112 @@ class BuyerTest(unittest.TestCase):
             self.assertIn("折合每月 $35.67", buyer.sent[0])
             self.assertNotIn(("GET", BASE + "cart.php?a=checkout"), site.calls)
 
-    def test_annual_price_over_28_5_a_month_is_skipped(self):
+    def test_annual_price_of_30_a_month_outside_a_sale_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
-            site = FakeSite(cycles=[("annually", "$348.00 USD 年繳")])
+            site = FakeSite(cycles=[("annually", "$360.00 USD 年繳")])
             buyer = self.buyer(tmp, site)
             self.assertEqual(buyer.order("540"), ba.OrderResult.DROP)
             self.assertIn("只有年付", buyer.sent[0])
-            self.assertIn("$348.00 USD 年繳，折合每月 $29.00", buyer.sent[0])
+            self.assertIn("$360.00 USD 年繳，折合每月 $30.00", buyer.sent[0])
             self.assertIsNone(site.posted_checkout)
+
+    def test_sale_annual_only_seednet_is_bought_at_any_price_the_balance_pays(self):
+        # User, 2026-12-20: a festive annual-only SeedNet, whatever it costs;
+        # max_total ($480) doesn't hold it, only the balance does.
+        link = BASE + "store/festive-offer/product-540"
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(cycles=[("annually", "$588.00 USD 年繳")],
+                            checkout=checkout_page(total="$588.00 USD", balance="$500.00 USD"))
+            buyer = self.buyer(tmp, site)
+            self.assertEqual(buyer.order(link), ba.OrderResult.WAIT)  # can't pay: no order, stays armed
+            self.assertIsNone(site.posted_checkout)
+            self.assertIn("余额不够全额付款", buyer.sent[0])
+            site.checkout = checkout_page(total="$588.00 USD", balance="$600.00 USD")
+            self.assertEqual(buyer.order(link), ba.OrderResult.BOUGHT)
+            self.assertEqual(site.configured[-1], "annually")
+            self.assertIn("seednet", buyer.done)
+            self.assertIn("付款后余额约 $12.00，下次活动前记得充值", buyer.sent[-2])
+
+    def test_sale_rule_needs_the_sale_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(cycles=[("annually", "$588.00 USD 年繳")],
+                            checkout=checkout_page(total="$588.00 USD", balance="$600.00 USD"))
+            buyer = self.buyer(tmp, site)
+            self.assertTrue(buyer.in_sale_group("1", BASE + "store/festive-offer"))
+            self.assertTrue(buyer.in_sale_group(BASE + "index.php?rp=/store/festive-offer/x", None))
+            self.assertFalse(buyer.in_sale_group(BASE + "store/taiwan-home-broadband/product-540", None))
+            self.assertFalse(buyer.in_sale_group("540", None))
+            # A regular group or a bare PID: the $30 cap.
+            self.assertEqual(buyer.order(BASE + "store/taiwan-home-broadband/product-540"), ba.OrderResult.DROP)
+            self.assertIsNone(site.posted_checkout)
+
+    def test_sale_with_several_cycles_keeps_the_30_cap(self):
+        link = BASE + "store/festive-offer/product-540"
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(cycles=[("quarterly", "$120.00 USD 季繳"), ("annually", "$588.00 USD 年繳")],
+                            checkout=checkout_page(total="$588.00 USD", balance="$600.00 USD"))
+            buyer = self.buyer(tmp, site)
+            self.assertEqual(buyer.order(link), ba.OrderResult.DROP)
+            self.assertIn("多周期", buyer.sent[0])
+            self.assertIsNone(site.posted_checkout)
+
+    def test_usa_static_quarterly_is_bought_but_not_nat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(name="1區 - 靜態 ATT 500Mbps VPS", desc="加州・美國 靜態IPv4・動態IPv6",
+                            cycles=[("monthly", "$29.00 USD 月繳"), ("quarterly", "$105.00 USD 季繳")],
+                            checkout=checkout_page(total="$105.00 USD", balance="$600.00 USD"))
+            buyer = self.buyer(tmp, site)
+            buyer.done["seednet"] = {"product": "SeedNet"}
+            self.assertEqual(buyer.order("320"), ba.OrderResult.BOUGHT)
+            self.assertEqual(site.configured, ["quarterly"])
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(name="1區NAT - ATT 500Mbps VPS", desc="加州・美國 靜態 IP",
+                            cycles=[("quarterly", "$105.00 USD 季繳")])
+            buyer = self.buyer(tmp, site)
+            self.assertEqual(buyer.order("321"), ba.OrderResult.DROP)
+            self.assertIsNone(site.posted_checkout)
+
+    def test_account_b_goes_for_japan_usa_first_in_the_real_config(self):
+        import yaml
+
+        config = yaml.safe_load((Path(__file__).resolve().parent.parent / "config.yaml").read_text("utf-8"))
+        section = config["boil_autobuy"]
+        self.assertEqual([t["key"] for t in section["targets"]], ["seednet", "jpus", "luckybox"])
+        b = section["accounts"]["b"]["targets"]
+        self.assertEqual([t["key"] for t in b], ["jpus", "seednet", "luckybox"])
+        # First choice keeps nothing back for the other; same rules as A otherwise.
+        self.assertFalse(b[0].get("need_balance") or b[1].get("need_balance"))
+        rules = lambda t: {k: v for k, v in t.items() if k != "need_balance"}  # noqa: E731
+        self.assertEqual([rules(t) for t in b[:2]], [rules(section["targets"][1]), rules(section["targets"][0])])
+        self.assertEqual(b[2], section["targets"][2])
+        # B's festive group: the Japan card is opened before SeedNet; with
+        # Japan bought, SeedNet keeps nothing back for it and is bought next.
+        with tempfile.TemporaryDirectory() as tmp:
+            site = FakeSite(name="2027 羊年 SoftBank 1000Mbps VPS", desc="東京・日本 動態 IP",
+                            cycles=[("annually", "$420.00 USD 年繳")],
+                            checkout=checkout_page(total="$420.00 USD", balance="$900.00 USD"))
+            site_request = site.request
+            page = category_html([("festive-offer", "節日特別提供")], [
+                {"pid": 540, "name": "2027 羊年 SeedNet 300Mbps VPS", "stock": 1, "bandwidth": DYNAMIC,
+                 "cycle": ("annually", "年繳")},
+                {"pid": 601, "name": "2027 羊年 SoftBank 1000Mbps VPS", "stock": 1, "region": "東京・日本",
+                 "bandwidth": "動態 IP", "cycle": ("annually", "年繳")},
+            ], current="festive-offer")
+
+            def request(method, url, **kwargs):
+                if url.endswith("store/festive-offer"):
+                    site.calls.append((method, url))
+                    return resp(page, BASE + "store/festive-offer")
+                return site_request(method, url, **kwargs)
+
+            buyer = self.buyer(tmp, site)
+            buyer.targets = buyer.cfg["targets"] = b
+            buyer.session.request = buyer.public_session.request = mock.Mock(side_effect=request)
+            buyer.arm([BASE + "store/festive-offer"], "tg-channel", True)
+            buyer.poll_armed()
+            added = [url for _, url in site.calls if "/product-" in url]
+            self.assertEqual(added[0], BASE + "store/festive-offer/product-601")
+            self.assertIn("jpus", buyer.done)
 
     def test_seednet_without_dynamic_is_not_bought(self):
         with tempfile.TemporaryDirectory() as tmp:
