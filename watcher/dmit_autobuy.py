@@ -32,6 +32,18 @@ also woken by triggers: the 30-min dmit monitor seeing PID 228 in stock,
 or a DMIT channel post naming T1.WEE (fac_tg_watch). The product is public,
 so a sighting is ordered at once (docs/autobuy-lessons.md section 1).
 
+Tokyo CN2 GIA side order (user, 2026-12-22): DMIT may put out a Tokyo CN2
+GIA plan at about $238 a year (maybe TYO.Pro.TINY). Once T1.WEE shows in
+stock (a probe, the order page, the monitor or a DMIT post) or is bought, a
+``gia_hunt`` window opens: right after the T1.WEE attempt, then every minute
+for 15 minutes, the buy line reads the PUBLIC store (cart.php, logged in),
+takes the Tokyo "Pro" (CN2 GIA) cards in stock, reads each one's annual price
+on its order page and orders ONE annual plan whose total is $228-248 (the
+nearest to $238). Unpaid order + TG invoice, like T1.WEE; its own marker
+(data/dmit_autobuy_gia_done.json): one only. In stock but priced outside
+the range: told once, not ordered. A product not in the public store is
+never ordered (hidden links: notify only).
+
 Order flow (WHMCS, checked 2026-12-18 on the public HKG twin, PID 197):
 cart.php?a=add&pid=N -> confproduct (cycle select hidden behind buttons,
 annual is the default; SSH key method "paste" + our public key, OS default
@@ -57,7 +69,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
-from .autobuy_status import Control, Heartbeat, Switch, ready_text
+from .autobuy_status import BOUGHT_REASON, Control, Heartbeat, Switch, ready_text
 from .config import load_config, telegram_credentials
 from .fac_autobuy import ChromeSession, _read_env, chrome_executable, parse_money
 from .fac_trigger import take_triggers
@@ -130,6 +142,25 @@ DEFAULTS: Dict[str, Any] = {
     # buyers (user, 2026-12-19). Triggers (monitor, TG) are still acted on.
     "pause_for_boil": True,
     "debug_dir": "data/debug/dmit_autobuy",
+    # Tokyo CN2 GIA plan at about $238 a year, looked for once T1.WEE is in
+    # stock or bought (user, 2026-12-22); see the module docstring.
+    "gia_hunt": {
+        "enabled": False,
+        "label": "东京 CN2 GIA ≈$238 年付",
+        "store_path": "cart.php",
+        "region": "Tokyo",
+        "name_prefix": "TYO",
+        # DMIT's CN2 GIA line is "Pro" (T1 = Tier 1, no China route).
+        "name_keywords": ["tyo+pro", "tyo+gia", "tyo+cn2"],
+        "cycle": "annually",
+        "aim": 238.0,
+        "min_total": 228.0,
+        "max_total": 248.0,
+        "window_minutes": 15,
+        "check_seconds": 60,
+        "max_candidates": 4,
+        "marker_file": "data/dmit_autobuy_gia_done.json",
+    },
 }
 INVOICE_ID = re.compile(r"viewinvoice\.php\?id=(\d+)")
 ORDER_NUMBER = re.compile(r"(?:訂單編號|订单编号|Order Number)\D{0,20}(\d{5,})", re.I)
@@ -158,6 +189,30 @@ def complete_ids(page_html: str) -> Tuple[Optional[str], Optional[str]]:
     return (order.group(1) if order else None, invoice.group(1) if invoice else None)
 
 
+def gia_candidates(products: List[Any], hunt: Dict[str, Any], exclude_pid: int) -> List[Any]:
+    """The store cards worth opening: in stock, in the hunt's region, a CN2
+    GIA ("Pro") name, not the T1.WEE target itself."""
+    prefix = str(hunt.get("name_prefix") or "").lower()
+    region = str(hunt.get("region") or "").lower()
+    out = []
+    for product in products:
+        name = str(product.name or "")
+        if not product.available or str(product.product_id) == str(exclude_pid):
+            continue
+        if not ((region and str(product.region or "").lower() == region) or (prefix and name.lower().startswith(prefix))):
+            continue
+        if keyword_hit(name, [str(value) for value in hunt["name_keywords"]]):
+            out.append(product)
+    return out[: int(hunt.get("max_candidates") or 4)]
+
+
+def gia_pick(prices: List[Tuple[Any, str, float]], hunt: Dict[str, Any]) -> Optional[Tuple[Any, str, float]]:
+    """The (pid, name, annual price) inside min..max, nearest to the aim."""
+    low, high, aim = float(hunt["min_total"]), float(hunt["max_total"]), float(hunt["aim"])
+    inside = [item for item in prices if low <= item[2] <= high]
+    return min(inside, key=lambda item: abs(item[2] - aim)) if inside else None
+
+
 def round_gap(span: Any, rng: Callable[[float, float], float] = random.uniform) -> float:
     low, high = (float(value) for value in span)
     return rng(low, high)
@@ -168,6 +223,15 @@ class ExitFault(RuntimeError):
         super().__init__(reason)
         self.reason = reason
         self.blocked = blocked
+
+
+class Target:
+    """What one order goes for: T1.WEE (the main target) or the GIA plan."""
+
+    def __init__(self, pid: int, label: str, keywords: List[str], cycle: str, max_total: float,
+                 marker_path: Path, min_total: float = 0.0, gia: bool = False):
+        self.pid, self.label, self.keywords, self.cycle = int(pid), label, list(keywords), cycle
+        self.max_total, self.min_total, self.marker_path, self.gia = float(max_total), float(min_total), marker_path, gia
 
 
 class ProbeExit:
@@ -336,6 +400,7 @@ class DmitAutoBuyer:
     def __init__(self, config: Dict[str, Any], args: argparse.Namespace):
         cfg = dict(DEFAULTS)
         cfg.update(config.get("dmit_autobuy") or {})
+        cfg["gia_hunt"] = dict(DEFAULTS["gia_hunt"], **((config.get("dmit_autobuy") or {}).get("gia_hunt") or {}))
         self.cfg = cfg
         self.args = args
         self.base_url = str(cfg["base_url"])
@@ -343,6 +408,14 @@ class DmitAutoBuyer:
         self.keywords = [str(value) for value in (getattr(args, "keywords", None) or cfg["name_keywords"])]
         self.max_total = float(cfg["max_total"])
         self.marker_path = Path(str(cfg["marker_file"]))
+        self.main = Target(self.pid, str(cfg["product_label"]), self.keywords, str(cfg["cycle"]),
+                           self.max_total, self.marker_path)
+        self.hunt = cfg["gia_hunt"]
+        self.gia_marker = Path(str(self.hunt["marker_file"]))
+        self.gia_until = float("-inf")
+        self.gia_next = float("-inf")
+        self.gia_told: set = set()
+        self.gia_note = ""  # the "looking now" TG, sent by the first round (never during a T1.WEE order)
         self.trigger_dir = str(cfg["trigger_dir"])
         account_file = Path(str(cfg["account_file"]))
         account = _read_env(account_file) if account_file.exists() else {}
@@ -393,7 +466,10 @@ class DmitAutoBuyer:
 
     @property
     def add_url(self) -> str:
-        return urljoin(self.base_url, "cart.php?a=add&pid=%d" % self.pid)
+        return self.pid_url(self.pid)
+
+    def pid_url(self, pid: int) -> str:
+        return urljoin(self.base_url, "cart.php?a=add&pid=%d" % int(pid))
 
     # -- plumbing ----------------------------------------------------------
     def beat(self, **values: Any) -> None:
@@ -512,33 +588,39 @@ class DmitAutoBuyer:
         return max(ids) if ids else 0
 
     # -- ordering ----------------------------------------------------------
-    def order(self, why: str, dry_run: bool = False) -> str:
+    def order(self, why: str, dry_run: bool = False, target: Optional[Target] = None) -> str:
         """One order attempt through the buy line. The browser is started and
         stopped by the caller."""
-        self.last_attempt = time.monotonic()
+        target = target or self.main
+        url = self.pid_url(target.pid)
+        if not target.gia:
+            self.last_attempt = time.monotonic()
         started = time.monotonic()
-        self.beat(state="ordering", detail="有货（%s），正在下单" % why)
+        self.beat(state="ordering", detail="%s 有货（%s），正在下单" % (target.label, why))
         if not self.logged_in_now():
-            return self.order_failed("登录失败")
-        self.goto(self.add_url)
+            return self.order_failed("登录失败", target)
+        self.goto(url)
         page_html = self.wait_order_page(self.page)
         try:
             in_stock, name, plans = self.parser.parse_order_page(page_html, self.page.url)
         except ParseError:
             self.save_debug("order-page")
-            return self.order_failed("下单页认不出来（已存 debug）")
+            return self.order_failed("下单页认不出来（已存 debug）", target)
         if not in_stock:
-            LOG.info("PID %d is sold out on the order page", self.pid)
+            LOG.info("PID %d is sold out on the order page", target.pid)
             return OrderResult.WAIT
-        if not name or not keyword_hit(name, self.keywords):
+        if not target.gia:
+            self.start_gia_hunt("T1.WEE 下单页有货")
+        if not name or not keyword_hit(name, target.keywords):
             self.notify("⚠️ <b>DMIT PID %d 卖的是「%s」</b>，不是目标 %s，不下单。\n%s"
-                        % (self.pid, html.escape(str(name)), html.escape(str(self.cfg["product_label"])), self.add_url))
+                        % (target.pid, html.escape(str(name)), html.escape(target.label), url))
             return OrderResult.DROP
-        cycle = str(self.cfg["cycle"])
+        cycle = target.cycle
         price = parse_money(plans.get(cycle))
-        if price is None or price > self.max_total:
-            self.notify("⚠️ <b>DMIT %s 年付价格 %s</b>，超过上限 $%g 或没有年付，不下单。\n%s"
-                        % (html.escape(name), html.escape(str(plans.get(cycle))), self.max_total, self.add_url))
+        if price is None or price > target.max_total or price < target.min_total:
+            self.notify("⚠️ <b>DMIT %s 年付价格 %s</b>，不在 $%g–%g 之内或没有年付，不下单。\n%s"
+                        % (html.escape(name), html.escape(str(plans.get(cycle))), target.min_total,
+                           target.max_total, url))
             return OrderResult.DROP
         self.page.evaluate(
             """(cycle) => { const s = document.querySelector('#inputBillingcycle');
@@ -562,15 +644,15 @@ class DmitAutoBuyer:
             self.save_debug("after-config")
             return self.order_failed("配置页点「繼續」后没进购物车")
         total = self.wait_total()
-        if total is None or total > self.max_total:
+        if total is None or total > target.max_total:
             # Leftovers in the cart (an earlier run) push the total up: empty, retry once.
             LOG.warning("cart total %s over the cap; emptying the cart", total)
             self.goto(urljoin(self.base_url, "cart.php?a=empty"))
             if getattr(self, "_retried_cart", False):
                 self._retried_cart = False
-                return self.order_failed("购物车总价 %s 超过上限" % total)
+                return self.order_failed("购物车总价 %s 超过上限" % total, target)
             self._retried_cart = True
-            return self.order(why, dry_run)
+            return self.order(why, dry_run, target)
         self._retried_cart = False
         self.goto(urljoin(self.base_url, "cart.php?a=checkout"))
         if not self.logged_in():
@@ -578,16 +660,16 @@ class DmitAutoBuyer:
             self.login_ok = self.check_login()
             self.last_login_check = time.monotonic()
             if not self.login_ok:
-                return self.order_failed("结账时发现没登录，自动登录也失败")
+                return self.order_failed("结账时发现没登录，自动登录也失败", target)
             self.goto(urljoin(self.base_url, "cart.php?a=checkout"))
         try:
             self.page.locator("#btnCompleteOrder").wait_for(state="visible", timeout=20000)
         except Exception:
             self.save_debug("checkout-page")
-            return self.order_failed("结账页没出现「完成訂購」按钮")
+            return self.order_failed("结账页没出现「完成訂購」按钮", target)
         checkout_total = cart_total(self.body_text())
-        if checkout_total is not None and checkout_total > self.max_total:
-            return self.order_failed("结账页总价 $%g 超过上限" % checkout_total)
+        if checkout_total is not None and checkout_total > target.max_total:
+            return self.order_failed("结账页总价 $%g 超过上限" % checkout_total, target)
         if not self.wait_turnstile():
             LOG.warning("checkout Turnstile gave no token; submitting anyway")
         tos = self.page.locator("#accepttos")
@@ -597,7 +679,7 @@ class DmitAutoBuyer:
         LOG.info("submitting the DMIT checkout (%s, %.1f s since the trigger)%s",
                  name, time.monotonic() - started, " WITHOUT ToS (dry run)" if dry_run else "")
         self.page.locator("#btnCompleteOrder").click()
-        return self.after_submit(name, price, known, dry_run)
+        return self.after_submit(name, price, known, dry_run, target)
 
     def wait_total(self, seconds: float = 15.0) -> Optional[float]:
         deadline = time.monotonic() + seconds
@@ -629,7 +711,9 @@ class DmitAutoBuyer:
             time.sleep(1)
         return False
 
-    def after_submit(self, name: str, price: float, known: Optional[int], dry_run: bool) -> str:
+    def after_submit(self, name: str, price: float, known: Optional[int], dry_run: bool,
+                     target: Optional[Target] = None) -> str:
+        target = target or self.main
         alert = float(self.cfg["checkout_alert_seconds"])
         limit = float(self.cfg["checkout_wait_seconds"])
         started = time.monotonic()
@@ -645,7 +729,8 @@ class DmitAutoBuyer:
                 if dry_run:
                     self.notify("🚨 <b>DMIT 演练意外建了单</b>（账单 %s），请上去取消。" % newest)
                     return OrderResult.BOUGHT
-                return self.record_order(name, price, None, str(newest) if newest else None, "结账后跳到了付款网关")
+                return self.record_order(name, price, None, str(newest) if newest else None, "结账后跳到了付款网关",
+                                         target)
             if "a=checkout" in url or "a=view" in url:
                 try:
                     errors = self.page.locator(".alert-danger, .checkout-error-feedback").filter(visible=True).all_inner_texts()
@@ -658,7 +743,7 @@ class DmitAutoBuyer:
                         print("DRY RUN OK: checkout refused without ToS:", text[:200])
                         return OrderResult.WAIT
                     self.save_debug("checkout-error")
-                    return self.order_failed("结账页报错：%s" % text[:300])
+                    return self.order_failed("结账页报错：%s" % text[:300], target)
             if not told and time.monotonic() - started >= alert and not dry_run:
                 told = True
                 self.notify("⏳ <b>DMIT 结账 %d 秒没反应</b>\n可以手动上去看：先看账单页有没有新账单，有就付那张，别再下一单。\n"
@@ -671,40 +756,146 @@ class DmitAutoBuyer:
                 return OrderResult.FAILED
             newest = self.newest_invoice()
             if newest and known is not None and newest > known:
-                return self.record_order(name, price, None, str(newest), "账单页找到新账单（结账页没回）")
+                return self.record_order(name, price, None, str(newest), "账单页找到新账单（结账页没回）", target)
             self.save_debug("checkout-hang")
-            return self.order_failed("结账 %d 秒没反应，账单页也没有新账单" % limit)
+            return self.order_failed("结账 %d 秒没反应，账单页也没有新账单" % limit, target)
         time.sleep(2)
         order_no, invoice = complete_ids(self.page.content())
         if dry_run:
             # Should never get here: without the ToS box WHMCS must refuse.
             self.notify("🚨 <b>DMIT 演练意外建了单</b>（订单 %s / 账单 %s），请上去取消。" % (order_no, invoice))
             return OrderResult.BOUGHT
-        return self.record_order(name, price, order_no, invoice, "")
+        return self.record_order(name, price, order_no, invoice, "", target)
 
-    def record_order(self, name: str, price: float, order_no: Optional[str], invoice: Optional[str], note: str) -> str:
+    def record_order(self, name: str, price: float, order_no: Optional[str], invoice: Optional[str], note: str,
+                     target: Optional[Target] = None) -> str:
+        target = target or self.main
         invoice_url = urljoin(self.base_url, "viewinvoice.php?id=%s" % invoice) if invoice else \
             urljoin(self.base_url, "clientarea.php?action=invoices")
         data = {
-            "product": name, "pid": self.pid, "plan": self.cfg["cycle"], "price": price,
+            "product": name, "pid": target.pid, "plan": target.cycle, "price": price,
             "order": order_no, "invoice": invoice, "invoice_url": invoice_url, "note": note,
             "at": datetime.now(timezone.utc).isoformat(),
         }
-        self.marker_path.parent.mkdir(parents=True, exist_ok=True)
-        self.marker_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        target.marker_path.parent.mkdir(parents=True, exist_ok=True)
+        target.marker_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        if target.gia:
+            after = "%s只抢这一台，不再找了。" % self.hunt["label"]
+        elif self.gia_open():
+            after = "T1.WEE 抢购已自动停止；接下来到 %s 还会在东京区找%s。" % (
+                datetime.fromtimestamp(time.time() + self.gia_until - time.monotonic()).strftime("%H:%M"),
+                self.hunt["label"])
+        else:
+            after = "抢购程序已自动停止。"
         self.notify(
             "✅ <b>DMIT 下单成功：%s 年付 $%.2f</b>\n订单 %s，账单 %s（<b>未付款</b>）%s\n"
-            "付款：%s\nDMIT 没付的单过一阵可能被自动取消，请尽快付款。抢购程序已自动停止。"
+            "付款：%s\nDMIT 没付的单过一阵可能被自动取消，请尽快付款。%s"
             % (html.escape(name), price, order_no or "?", invoice or "?",
-               "\n" + html.escape(note) if note else "", invoice_url)
+               "\n" + html.escape(note) if note else "", invoice_url, after)
         )
         return OrderResult.BOUGHT
 
-    def order_failed(self, why: str) -> str:
-        LOG.warning("order failed: %s", why)
+    def order_failed(self, why: str, target: Optional[Target] = None) -> str:
+        target = target or self.main
+        LOG.warning("order failed (%s): %s", target.label, why)
         self.notify("❌ <b>DMIT %s 下单失败</b>：%s\n手动下单：%s"
-                    % (html.escape(str(self.cfg["product_label"])), html.escape(why), self.add_url))
+                    % (html.escape(target.label), html.escape(why), self.pid_url(target.pid)))
         return OrderResult.FAILED
+
+    # -- Tokyo CN2 GIA side order (user, 2026-12-22) -------------------------
+    def gia_open(self) -> bool:
+        return bool(self.hunt.get("enabled")) and not self.gia_marker.exists() and time.monotonic() < self.gia_until
+
+    def start_gia_hunt(self, why: str) -> None:
+        """T1.WEE is in stock (or bought): look for the GIA plan for a while."""
+        if not self.hunt.get("enabled") or self.gia_marker.exists():
+            return
+        now = time.monotonic()
+        fresh = now >= self.gia_until
+        self.gia_until = max(self.gia_until, now + float(self.hunt["window_minutes"]) * 60)
+        if fresh:
+            self.gia_next = now
+            self.gia_told = set()
+            LOG.info("GIA hunt open for %s min (%s)", self.hunt["window_minutes"], why)
+            self.gia_note = ("🔎 <b>DMIT T1.WEE 有货</b>（%s）\n接下来 %s 分钟每 %s 秒看一次公开商店的东京区，"
+                        "找%s（$%g–%g，CN2 GIA / Pro），有就下一单年付（不付款，发账单）。"
+                        % (html.escape(why), self.hunt["window_minutes"], self.hunt["check_seconds"],
+                           html.escape(str(self.hunt["label"])), float(self.hunt["min_total"]),
+                           float(self.hunt["max_total"])))
+
+    def gia_due(self) -> bool:
+        if not self.gia_open() or time.monotonic() < self.gia_next:
+            return False
+        control = self.switch.control
+        # The T1.WEE purchase pauses the buyer, a pause by hand stops this too.
+        return not control.paused() or control.read().get("reason") == BOUGHT_REASON
+
+    def gia_round(self) -> str:
+        """One look at the public store; orders the plan if it is there."""
+        self.gia_next = time.monotonic() + float(self.hunt["check_seconds"])
+        if self.gia_note:
+            note, self.gia_note = self.gia_note, ""
+            self.notify(note)
+        try:
+            self.chrome.start()
+            result = self.gia_look()
+        except Exception as exc:
+            LOG.exception("GIA hunt round failed")
+            result = OrderResult.FAILED
+            if "error" not in self.gia_told:
+                self.gia_told.add("error")
+                self.notify("⚠️ DMIT 找%s时出错：%s（下一分钟再看）"
+                            % (html.escape(str(self.hunt["label"])), html.escape(str(exc).splitlines()[0][:200])))
+        finally:
+            self.chrome.stop()
+        if result == OrderResult.BOUGHT:
+            self.gia_until = float("-inf")
+        elif time.monotonic() + float(self.hunt["check_seconds"]) >= self.gia_until and "end" not in self.gia_told:
+            self.gia_told.add("end")
+            self.notify("🔎 DMIT %s：%s 分钟里公开商店的东京区都没看到，不找了（下次 T1.WEE 有货再找）。"
+                        % (html.escape(str(self.hunt["label"])), self.hunt["window_minutes"]))
+        return result
+
+    def gia_look(self, look_only: bool = False) -> str:
+        if not self.logged_in_now():
+            return OrderResult.FAILED
+        self.goto(urljoin(self.base_url, str(self.hunt["store_path"])))
+        deadline = time.monotonic() + 20
+        text = self.page.content()
+        while "cart-products-box" not in text and time.monotonic() < deadline:
+            time.sleep(0.5)
+            text = self.page.content()
+        cards = gia_candidates(self.parser.parse_catalog(text), self.hunt, self.pid)
+        LOG.info("GIA hunt: %d Tokyo CN2 GIA card(s) in stock: %s", len(cards),
+                 ", ".join("%s %s (%s %s)" % (c.product_id, c.name, c.price, c.billing_cycle) for c in cards) or "-")
+        prices: List[Tuple[Any, str, float]] = []
+        seen: List[str] = []
+        cycle = str(self.hunt["cycle"])
+        for card in cards:
+            self.goto(self.pid_url(int(card.product_id)))
+            in_stock, name, plans = self.parser.parse_order_page(self.wait_order_page(self.page), self.page.url)
+            price = parse_money(plans.get(cycle))
+            seen.append("%s（PID %s）年付 %s" % (name or card.name, card.product_id, plans.get(cycle) or "没有"))
+            if in_stock and price is not None:
+                prices.append((int(card.product_id), str(name or card.name), price))
+        pick = gia_pick(prices, self.hunt)
+        if look_only:
+            print("GIA CHECK: %d card(s) in stock:" % len(cards), "; ".join(seen) or "-", "| would order:", pick)
+            return OrderResult.WAIT
+        if pick is None:
+            key = "|".join(sorted(seen))
+            if seen and key not in self.gia_told:
+                self.gia_told.add(key)
+                self.notify("🔎 DMIT 东京区有 CN2 GIA 有货，但年付不在 $%g–%g，不下单：\n%s"
+                            % (float(self.hunt["min_total"]), float(self.hunt["max_total"]),
+                               "\n".join(html.escape(line) for line in seen)))
+            return OrderResult.WAIT
+        pid, name, price = pick
+        self.notify("🟢 <b>DMIT 东京区出现 %s 年付 $%.2f</b>（PID %d，公开商店里），马上下单…\n%s"
+                    % (html.escape(name), price, pid, self.pid_url(pid)))
+        target = Target(pid, str(self.hunt["label"]), [name.lower()], cycle, float(self.hunt["max_total"]),
+                        self.gia_marker, float(self.hunt["min_total"]), gia=True)
+        return self.order("东京区 GIA", target=target)
 
     def attempt(self, why: str) -> str:
         now = time.monotonic()
@@ -726,6 +917,7 @@ class DmitAutoBuyer:
         finally:
             self.chrome.stop()
         if result == OrderResult.BOUGHT:
+            self.start_gia_hunt("T1.WEE 已抢到")
             self.switch.bought(self.marker_result())
             self.armed_until = float("-inf")
         elif result == OrderResult.DROP:
@@ -895,6 +1087,7 @@ class DmitAutoBuyer:
         if in_stock:
             self.notify("🟢 <b>DMIT %s 有货！</b>（探寻节点「%s」看到）马上下单…\n%s"
                         % (html.escape(str(name)), html.escape(item.name), self.add_url))
+            self.start_gia_hunt("探寻节点「%s」看到" % item.name)
         return in_stock
 
     # -- main loop -----------------------------------------------------------
@@ -930,6 +1123,9 @@ class DmitAutoBuyer:
         startup_told = False
         try:
             while not self.stopping:
+                if self.gia_due():  # also after the T1.WEE purchase paused the buyer
+                    self.gia_round()
+                    continue
                 if self.switch.hold():
                     take_triggers(self.trigger_dir)  # a paused buyer ignores sightings
                     self.armed_until = float("-inf")
@@ -945,6 +1141,8 @@ class DmitAutoBuyer:
                     LOG.info("trigger from %s: %s", trigger.get("source"), str(trigger.get("text"))[:120])
                     self.armed_until = now + float(self.cfg["arm_minutes"]) * 60
                     self.next_armed_check = now
+                    self.start_gia_hunt("%s 提醒" % ("DMIT 频道" if "tg" in str(trigger.get("source") or "").lower()
+                                                     else "30 分钟监控"))
                 busy = self.boil_busy()
                 if self.login_due() and not busy:
                     self.last_login_check = now
@@ -1014,6 +1212,15 @@ class DmitAutoBuyer:
             finally:
                 self.chrome.stop()
 
+    def run_gia_check(self) -> int:
+        """Read the public store once as the hunt does; never orders."""
+        try:
+            self.chrome.start()
+            self.gia_look(look_only=True)
+            return 0
+        finally:
+            self.chrome.stop()
+
     def run_probe_once(self, names: List[str]) -> int:
         items = [item for item in self.probes.exits + self.probes.standby if not names or item.name in names]
         bad = 0
@@ -1041,6 +1248,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--keywords", nargs="+", help="with --dry-run: name keywords for --pid (e.g. hkg+wee)")
     parser.add_argument("--probe-once", nargs="*", metavar="EXIT",
                         help="probe the target once through each (or the named) exit, 8 s apart, and exit")
+    parser.add_argument("--gia-check", action="store_true",
+                        help="read the public store once for the Tokyo GIA plan (no order) and exit")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -1048,7 +1257,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     config = load_config(args.config)
-    one_off = args.check_login or args.dry_run or args.probe_once is not None
+    one_off = args.check_login or args.dry_run or args.gia_check or args.probe_once is not None
     if not one_off and not (config.get("dmit_autobuy") or {}).get("enabled"):
         LOG.info("dmit_autobuy is disabled in the config")
         return 0
@@ -1064,6 +1273,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return buyer.run_dry_run()
     if args.probe_once is not None:
         return buyer.run_probe_once(args.probe_once)
+    if args.gia_check:
+        return buyer.run_gia_check()
     return buyer.run()
 
 

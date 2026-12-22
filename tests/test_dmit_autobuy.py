@@ -302,3 +302,88 @@ class BoilPauseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GiaHuntTest(unittest.TestCase):
+    """Tokyo CN2 GIA ~$238/yr side order (user, 2026-12-22)."""
+
+    def setUp(self):
+        from watcher.dmit_autobuy import DEFAULTS
+
+        self.hunt = dict(DEFAULTS["gia_hunt"], enabled=True)
+
+    @staticmethod
+    def card(pid, name, region="Tokyo", available=True):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(product_id=str(pid), name=name, region=region, available=available,
+                               price=None, billing_cycle=None)
+
+    def test_only_tokyo_cn2_gia_cards_in_stock(self):
+        from watcher.dmit_autobuy import gia_candidates
+
+        cards = [
+            self.card(138, "TYO.AS3.Pro.TINY"),
+            self.card(228, "TYO.AS3.T1.WEE"),          # the T1.WEE target itself
+            self.card(133, "TYO.AS3.T1.MINI"),         # Tier 1, not CN2 GIA
+            self.card(139, "TYO.AS3.Pro.STARTER", available=False),
+            self.card(217, "HKG.Pro.MongKok", region="Hong Kong"),
+            self.card(300, "TYO.AS3.Pro.WEE"),
+        ]
+        found = gia_candidates(cards, self.hunt, 228)
+        self.assertEqual([c.product_id for c in found], ["138", "300"])
+
+    def test_price_must_be_228_to_248_nearest_238(self):
+        from watcher.dmit_autobuy import gia_pick
+
+        self.assertEqual(gia_pick([(138, "a", 299.0), (300, "b", 249.0), (301, "c", 227.99)], self.hunt), None)
+        self.assertEqual(gia_pick([(138, "a", 248.0), (300, "b", 236.0), (301, "c", 228.0)], self.hunt)[0], 300)
+
+    def buyer(self, folder):
+        from types import SimpleNamespace
+
+        from watcher.dmit_autobuy import DmitAutoBuyer
+
+        config = {"dmit_autobuy": {
+            "account_file": str(Path(folder) / "none.env"), "marker_file": str(Path(folder) / "t1.json"),
+            "gia_hunt": {"enabled": True, "marker_file": str(Path(folder) / "gia.json")},
+        }}
+        args = SimpleNamespace(no_notify=True, probe_once=["x"], chrome="/x/chrome")
+        with mock.patch("watcher.dmit_autobuy.telegram_credentials", return_value={"token": "", "chat_id": ""}):
+            buyer = DmitAutoBuyer(config, args)
+        buyer.told = []
+        buyer.notify = buyer.told.append
+        buyer.switch = mock.Mock()
+        buyer.switch.control.paused.return_value = False
+        return buyer
+
+    def test_window_opens_quietly_and_runs_after_the_t1_purchase_only(self):
+        from watcher.autobuy_status import BOUGHT_REASON
+
+        with tempfile.TemporaryDirectory() as folder:
+            buyer = self.buyer(folder)
+            self.assertEqual(buyer.hunt["min_total"], 228.0)  # defaults kept under a partial config
+            self.assertFalse(buyer.gia_due())
+            buyer.start_gia_hunt("T1.WEE 下单页有货")
+            self.assertEqual(buyer.told, [])  # nothing sent while T1.WEE is being ordered
+            self.assertTrue(buyer.gia_due())
+            buyer.switch.control.paused.return_value = True
+            buyer.switch.control.read.return_value = {"reason": BOUGHT_REASON}
+            self.assertTrue(buyer.gia_due())  # paused by the T1.WEE purchase: still looks
+            buyer.switch.control.read.return_value = {"reason": "在 Telegram 手动停止"}
+            self.assertFalse(buyer.gia_due())  # paused by hand: no
+            Path(folder, "gia.json").write_text("{}")
+            buyer.switch.control.paused.return_value = False
+            self.assertFalse(buyer.gia_due())  # one GIA plan only
+
+    def test_gia_order_writes_its_own_marker(self):
+        from watcher.dmit_autobuy import Target
+
+        with tempfile.TemporaryDirectory() as folder:
+            buyer = self.buyer(folder)
+            target = Target(138, "东京 CN2 GIA ≈$238 年付", ["tyo.as3.pro.tiny"], "annually", 248,
+                            Path(folder, "gia.json"), 228, gia=True)
+            buyer.record_order("TYO.AS3.Pro.TINY", 238.0, "123", "456", "", target)
+            self.assertTrue(Path(folder, "gia.json").exists())
+            self.assertFalse(Path(folder, "t1.json").exists())
+            self.assertIn("只抢这一台", buyer.told[-1])
