@@ -230,9 +230,14 @@ dmit_autobuy:
   # Standby (user, 12-18 evening): AWS HK, then the Akari boxes DMIT lets in.
   # Only BestVM DE (leaves over IPv6) passed; BestVM HK 年付 / TW / JP B / SG /
   # US all get DMIT's own 403 page.
+  # A standby probes in Camoufox (user, 12-22: an exit failing means
+  # Cloudflare got strict, so the stand-in goes with the new browser), one
+  # fixed identity per exit (data/dmit_probe/<exit>-fox.fox.json), its
+  # timezone matching the exit's country.
+  probe_standby_browser: camoufox
   probe_standby:
-    - {name: AWS HK, proxy: "socks5://127.0.0.1:1110"}
-    - {name: BestVM DE, proxy: "socks5://127.0.0.1:1116"}
+    - {name: AWS HK, proxy: "socks5://127.0.0.1:1110", fox_timezone: Asia/Hong_Kong}
+    - {name: BestVM DE, proxy: "socks5://127.0.0.1:1116", fox_timezone: Europe/Berlin}
   probe_round_seconds: [80, 95]
   probe_exit_gap_seconds: [270, 360]
 

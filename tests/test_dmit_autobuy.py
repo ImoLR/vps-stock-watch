@@ -174,6 +174,65 @@ class ProbeGroupTest(unittest.TestCase):
         run(probes, clock, 1300)
         self.assertEqual(len([text for text in told if "全部不通" in text and "🚨" in text]), 1)
 
+    def test_standby_steps_in_with_camoufox(self):
+        # User 12-22: a failed exit means Cloudflare got strict, the stand-in goes with the new browser.
+        cfg = dict(CFG, probe_standby_browser="camoufox",
+                   probe_standby=[{"name": "S", "proxy": "socks5://127.0.0.1:1113"},
+                                  {"name": "T", "proxy": "socks5://127.0.0.1:1114", "browser": "chromium"}])
+        told = []
+        probes = ProbeGroup(cfg, told.append, clock=Clock(), rng=lambda low, high: low)
+        self.assertEqual([item.browser for item in probes.exits], ["chromium"] * 3)
+        self.assertEqual([item.browser for item in probes.standby], ["camoufox", "chromium"])
+        probes.tunnel_open = lambda item: True
+        probes.failed(probes.exits[1], ExitFault("timeout"))
+        self.assertIn("「S」（新浏览器）", told[-1])
+        self.assertNotIn("「T」（新浏览器）", told[-1])
+
+
+class ProbeBrowserTest(unittest.TestCase):
+    def buyer(self):
+        from types import SimpleNamespace
+
+        from watcher.dmit_autobuy import DEFAULTS, DmitAutoBuyer
+
+        cfg = dict(DEFAULTS, probe_profile_dir="data/dmit_probe")
+        return SimpleNamespace(cfg=cfg, executable="/x/chrome"), DmitAutoBuyer.probe_session
+
+    def test_standby_session_is_camoufox_with_its_own_identity(self):
+        from watcher.dmit_autobuy import ProbeExit
+        from watcher.fac_autobuy import ChromeSession
+        from watcher.fox import FoxSession
+
+        buyer, session = self.buyer()
+        aws = ProbeExit({"name": "AWS HK", "proxy": "socks5://127.0.0.1:1110", "fox_timezone": "Asia/Hong_Kong"},
+                        "standby")
+        aws.browser = "camoufox"
+        fox = session(buyer, aws)
+        self.assertIsInstance(fox, FoxSession)
+        self.assertEqual(str(fox.profile_dir), "data/dmit_probe/aws-hk-fox")
+        self.assertEqual(str(fox.identity_file), "data/dmit_probe/aws-hk-fox.fox.json")
+        self.assertEqual((fox.proxy, fox.timezone), ("socks5://127.0.0.1:1110", "Asia/Hong_Kong"))
+        hk = ProbeExit({"name": "BestVM HK 标准", "proxy": "socks5://127.0.0.1:1111"}, "probe")
+        hk.browser = "chromium"
+        self.assertIsInstance(session(buyer, hk), ChromeSession)
+
+    def test_verify_button_is_clicked_when_there_is_no_box(self):
+        # dmit.io 12-22 12:31: a plain "Verify you are human" button, no Turnstile frame: never clicked.
+        from watcher import fox
+
+        button = mock.Mock()
+        button.count.return_value = 1
+        button.bounding_box.return_value = {"x": 192, "y": 336, "width": 166, "height": 35}
+        page = mock.Mock(frames=[mock.Mock(url="https://www.dmit.io/cart.php?a=add&pid=228")])
+        page.get_by_role.return_value.first = button
+        self.assertFalse(fox.click_turnstile(page))  # other sites: box only, as before
+        self.assertTrue(fox.click_turnstile(page, button=True))
+        page.mouse.click.assert_called_once_with(275, 353.5)
+        name = page.get_by_role.call_args.kwargs["name"]
+        self.assertTrue(name.search("Verify you are human") and name.search("確認您是真人"))
+        button.count.return_value = 0
+        self.assertFalse(fox.click_turnstile(page, button=True))
+
 
 class TriggerTest(unittest.TestCase):
     def test_monitor_wakes_the_buyer_on_autobuy_pid(self):

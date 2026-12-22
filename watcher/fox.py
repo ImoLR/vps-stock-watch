@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -187,27 +188,52 @@ class FoxSession:
         self._playwright = self.context = self.page = None
 
 
-def click_turnstile(page: Any, move: bool = False) -> bool:
-    """Click Cloudflare's Turnstile box if one is on the page (Camoufox, like
-    the FAC buyer's Chromium since 2026-12-07, sometimes has to tick it).
-    ``move``: glide the mouse there first, as the FAC buyer does (plain
-    Chromium; Camoufox moves it like a person by itself). True if clicked."""
+VERIFY_BUTTON = re.compile(r"verify you are human|確認您是真人|确认您是真人|驗證您是人類|验证您是人类", re.I)
+
+
+def _turnstile_box(page: Any) -> Optional[Dict[str, float]]:
     frame = next((f for f in page.frames if "challenges.cloudflare.com" in (f.url or "")), None)
     if frame is None:
-        return False
+        return None
     try:
         box = frame.frame_element().bounding_box()
     except Exception:
+        return None
+    return box if box and box["width"] >= 20 else None
+
+
+def _verify_button_box(page: Any) -> Optional[Dict[str, float]]:
+    """Cloudflare's plain "Verify you are human" button, shown on the check
+    page instead of the box (dmit.io 2026-12-22 12:31: never clicked, 92 s lost)."""
+    try:
+        button = page.get_by_role("button", name=VERIFY_BUTTON).first
+        return button.bounding_box(timeout=1000) if button.count() else None
+    except Exception:
+        return None
+
+
+def click_turnstile(page: Any, move: bool = False, button: bool = False) -> bool:
+    """Click Cloudflare's Turnstile box if one is on the page (Camoufox, like
+    the FAC buyer's Chromium since 2026-12-07, sometimes has to tick it).
+    ``move``: glide the mouse there first, as the FAC buyer does (plain
+    Chromium; Camoufox moves it like a person by itself). ``button``: with no
+    box, click the check page's "Verify you are human" button instead (DMIT).
+    True if clicked."""
+    box = _turnstile_box(page)
+    what = "Turnstile box"
+    if box is not None:
+        x, y = box["x"] + 30, box["y"] + box["height"] / 2
+    elif button and (box := _verify_button_box(page)) is not None:
+        what = "\"Verify you are human\" button"
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    else:
         return False
-    if not box or box["width"] < 20:
-        return False
-    x, y = box["x"] + 30, box["y"] + box["height"] / 2
     if move:
         page.mouse.move(x - 120, y - 60)
         page.mouse.move(x, y, steps=12)
         time.sleep(0.3)
     page.mouse.click(x, y)
-    LOG.info("clicked the Turnstile box")
+    LOG.info("clicked the %s", what)
     return True
 
 
@@ -215,9 +241,10 @@ class TurnstileClicker:
     """While a challenge page stays up: a click after ``first`` s, then at
     most every ``every`` s, ``limit`` clicks in all."""
 
-    def __init__(self, first: float = 4.0, every: float = 10.0, limit: int = 3, move: bool = False):
+    def __init__(self, first: float = 4.0, every: float = 10.0, limit: int = 3, move: bool = False,
+                 button: bool = False):
         self.started = time.monotonic()
-        self.first, self.every, self.limit, self.move = first, every, limit, move
+        self.first, self.every, self.limit, self.move, self.button = first, every, limit, move, button
         self.clicks = 0
         self.last: Optional[float] = None
 
@@ -228,7 +255,7 @@ class TurnstileClicker:
         if self.last is not None and now - self.last < self.every:
             return
         try:
-            if click_turnstile(page, self.move):
+            if click_turnstile(page, self.move, self.button):
                 self.clicks += 1
                 self.last = now
         except Exception:

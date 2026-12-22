@@ -10,9 +10,12 @@ Probe group (like BOIL's, user 2026-12-18): three exits take turns opening
 the order page logged out, one page per round, in turn. Each IP waits a
 random 4.5-6 min after its probe (the user's rule) and rounds stay at least
 80-95 s (random) apart, so the three stay staggered: a probe every ~100 s. dmit.io keeps the whole
-site behind Cloudflare, so every probe is a plain Chromium (started
-directly, driven over CDP, headed under xvfb) with its own profile per exit,
-which keeps the exit's clearance.
+site behind Cloudflare, so every probe is a browser with its own profile per
+exit, which keeps the exit's clearance: a plain Chromium (started directly,
+driven over CDP, headed under xvfb) for the three, Camoufox for a standby
+stepping in (user, 2026-12-22: a failed exit means Cloudflare got strict,
+so the stand-in goes with the new browser; one fixed identity per exit).
+A check page's plain "Verify you are human" button is clicked like the box.
 The probe tunnels' key only reaches www.dmit.io / dmit.io and Cloudflare's
 challenge host; every other request is dropped here. A failed exit is
 benched (timeout: 10 min, block page: 60 min) and the standby takes its
@@ -118,6 +121,8 @@ DEFAULTS: Dict[str, Any] = {
     "probe_tunnel_alert_seconds": 600,
     "probe_profile_dir": "data/dmit_probe",
     "probe_cdp_port": 9299,
+    # The browser a standby probes with (an exit's own ``browser`` wins).
+    "probe_standby_browser": "camoufox",
     "probe_hosts": ["www.dmit.io", "dmit.io", "challenges.cloudflare.com"],
     # While a BOIL sale may be on (an alert window, a link armed or an order
     # going on in any BOIL buyer, as the voice guard reads them), no probe
@@ -173,6 +178,9 @@ class ProbeExit:
         self.address = (parts.hostname or "127.0.0.1", parts.port or 1080)
         self.slug = re.sub(r"[^a-z0-9]+", "-", self.name.lower()).strip("-") or str(self.address[1])
         self.role = role
+        # "chromium" or "camoufox"; a standby defaults to probe_standby_browser.
+        self.browser = str(item.get("browser") or "").lower()
+        self.fox_timezone = str(item.get("fox_timezone") or "")
         self.last_used = float("-inf")
         self.gap = 0.0  # this IP's own wait after its last probe (drawn each time)
         self.down_until = float("-inf")
@@ -193,6 +201,10 @@ class ProbeGroup:
         self.cfg = cfg
         self.exits = [ProbeExit(item, "probe") for item in cfg.get("probe_exits") or []]
         self.standby = [ProbeExit(item, "standby") for item in cfg.get("probe_standby") or []]
+        for item in self.exits + self.standby:
+            if not item.browser:
+                item.browser = str(cfg.get("probe_standby_browser") or "chromium").lower() \
+                    if item.role == "standby" else "chromium"
         self.tell = tell
         self.clock = clock
         self.rng = rng
@@ -215,11 +227,14 @@ class ProbeGroup:
     def plan(self) -> str:
         crew = self.crew()
         spare = [item for item in self.standby if self._usable(item) and item not in crew]
+        def label(item: ProbeExit) -> str:
+            return "「%s」%s" % (item.name, "（新浏览器）" if item.browser == "camoufox" else "")
+
         if len(crew) >= 2:
             return "现在由%s轮流查，每个 IP 每 4.5–6 分钟一次。后备还剩 %d 台。" % (
-                "".join("「%s」" % item.name for item in crew), len(spare))
+                "".join(label(item) for item in crew), len(spare))
         if crew:
-            return "暂时只剩「%s」，它每 4.5–6 分钟查一次。" % crew[0].name
+            return "暂时只剩%s，它每 4.5–6 分钟查一次。" % label(crew[0])
         return "探寻节点全部不通，TYO.T1.WEE 暂时查不到，只能靠 30 分钟监控和 DMIT 的 TG 频道。"
 
     def due_in(self) -> float:
@@ -424,7 +439,8 @@ class DmitAutoBuyer:
         """Wait for Cloudflare's check page to go; its box is clicked if it stops."""
         page = page or self.page
         # Camoufox moves the mouse like a person by itself; Chromium is glided there.
-        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=page is not self.page or not self.fox)
+        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=page is not self.page or not self.fox,
+                                   button=True)
         deadline = time.monotonic() + seconds
         while True:
             try:
@@ -722,42 +738,58 @@ class DmitAutoBuyer:
         return result
 
     # -- probe group -------------------------------------------------------
+    def probe_session(self, item: ProbeExit) -> Any:
+        """The exit's own browser, one profile per exit (Camoufox: also one
+        fixed identity per exit, so its clearance holds)."""
+        folder = Path(str(self.cfg["probe_profile_dir"]))
+        if item.browser == "camoufox":
+            from .fox import FoxSession
+
+            return FoxSession(
+                str(folder / ("%s-fox" % item.slug)), str(folder / ("%s-fox.fox.json" % item.slug)), item.proxy,
+                str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]),
+                item.fox_timezone or str(self.cfg["fox_timezone"]), float(self.cfg["fox_humanize_seconds"] or 0),
+            )
+        return ChromeSession(self.executable, str(folder / item.slug), int(self.cfg["probe_cdp_port"]),
+                             ["--proxy-server=%s" % item.proxy])
+
     def probe(self, item: ProbeExit) -> Tuple[bool, Optional[str]]:
         """Open the order page logged out through ``item``: (in stock, name).
 
         A plain Chromium started directly (like the buy line), one profile per
         exit: it keeps the exit's clearance and is let through at once on the
         next visit. A Playwright-launched Chromium was challenged on every
-        visit (27 s each, 2026-12-18) even with the clearance kept."""
+        visit (27 s each, 2026-12-18) even with the clearance kept. A standby
+        goes with Camoufox (``probe_standby_browser``); its tunnel drops any
+        other host, so no request filter there."""
         from playwright.sync_api import Error as PlaywrightError
 
         allowed = {str(host) for host in self.cfg["probe_hosts"]}
         timeout = float(self.cfg["challenge_seconds"])
+        fox = item.browser == "camoufox"
         started = time.monotonic()
-        chrome = ChromeSession(
-            self.executable, str(Path(str(self.cfg["probe_profile_dir"])) / item.slug),
-            int(self.cfg["probe_cdp_port"]), ["--proxy-server=%s" % item.proxy],
-        )
+        chrome = self.probe_session(item)
         try:
             chrome.start()
             page = chrome.page
-            page.route("**/*", lambda route: route.continue_()
-                       if urlsplit(route.request.url).hostname in allowed
-                       and route.request.resource_type not in ("image", "media", "font")
-                       else route.abort())
+            if not fox:
+                page.route("**/*", lambda route: route.continue_()
+                           if urlsplit(route.request.url).hostname in allowed
+                           and route.request.resource_type not in ("image", "media", "font")
+                           else route.abort())
             had_clearance = any(c["name"] == "cf_clearance" for c in page.context.cookies(self.base_url))
             launched = time.monotonic()
             page.goto(self.add_url, wait_until="domcontentloaded", timeout=timeout * 1000)
             loaded = time.monotonic()
             challenged = bool(re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I))
-            text, checking = self.read_probe_page(page, timeout)
-            timing = "browser %.1f s, page %.1f s, %s%s" % (
-                launched - started, loaded - launched,
+            text, checking = self.read_probe_page(page, timeout, move=not fox)
+            timing = "%s %.1f s, page %.1f s, %s%s" % (
+                "Camoufox" if fox else "browser", launched - started, loaded - launched,
                 "challenge %.1f s" % (time.monotonic() - loaded) if challenged else "no challenge",
                 "" if had_clearance else ", no clearance kept")
             if checking:
                 page.reload(wait_until="domcontentloaded", timeout=timeout * 1000)
-                text, checking = self.read_probe_page(page, timeout)
+                text, checking = self.read_probe_page(page, timeout, move=not fox)
             if checking:
                 self.parser._save_debug("probe-%s-challenge" % item.slug, text, page)
                 raise ExitFault("Cloudflare 验证 %d 秒没过（刷新过一次）" % (time.monotonic() - started), blocked=True)
@@ -776,6 +808,9 @@ class DmitAutoBuyer:
             raise ExitFault("浏览器出错：%s" % str(exc).splitlines()[0][:160])
         except RuntimeError as exc:  # Chromium did not start
             raise ExitFault("浏览器没启动：%s" % str(exc)[:160])
+        except Exception as exc:  # Camoufox did not start ...
+            first = (str(exc).splitlines() or [type(exc).__name__])[0]
+            raise ExitFault("%s出错：%s" % ("Camoufox " if fox else "浏览器", first[:160]))
         finally:
             chrome.stop()
         LOG.info("probe %s: PID %d %s (%s) in %.1f s (%s)", item.name, self.pid,
@@ -809,14 +844,16 @@ class DmitAutoBuyer:
             time.sleep(0.5)
 
     @classmethod
-    def read_probe_page(cls, page: Any, seconds: float) -> Tuple[str, bool]:
+    def read_probe_page(cls, page: Any, seconds: float, move: bool = True) -> Tuple[str, bool]:
         """(HTML, still on Cloudflare's check) once the order page shows a stock
-        signal or ``seconds`` are up; the check's box is clicked while it stays.
+        signal or ``seconds`` are up; the check's box (or its "Verify you are
+        human" button) is clicked while it stays; ``move``: glide the mouse
+        there (Chromium; Camoufox moves it by itself).
 
         Judged by the HTML, not the title: the title can look done while the
         check is still up (12-18 20:11 HK "Verify you are human", 20:19 DE
         blank check page), and a page still moving on reads blank (20:05)."""
-        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=True)
+        clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=move, button=True)
         deadline = time.monotonic() + seconds
         text = ""
         while True:

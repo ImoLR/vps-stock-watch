@@ -112,6 +112,12 @@ BestVM HK 年付、BestVM TW（JP B 更早）的 IPv4 和 IPv6 都被拦；AWS H
 DMIT 允许订单先不付款，所以抢购程序只建单，账单链接发 TG（`watcher/dmit_autobuy.py`）；下单用 Camoufox（用户 12-18），
 它拿到的是英文页面（「TOTAL DUE TODAY」「You must accept our Terms of Service」），解析中英文都要认；
 演练用公开有货的同款（HKG T1.WEE，PID 197）`--dry-run`：不勾条款提交，WHMCS 回「您必須同意我們的服務條款」，不建单。
+2026-12-22 12:18–16:00 dmit.io 的 Cloudflare 临时变严，几乎每个探寻 IP 都要点验证（5–44 秒）。验证页有时**不放勾选框，
+只放一个蓝色按钮「Verify you are human」**（`<input type="button">`，页面里找不到 challenges.cloudflare.com 的 iframe），
+只认勾选框的点击代码一次都没点，BestVM HK 标准 92 秒超时；AWS HK（IPv6）点了 6 次，却一直「Stuck looping?」——那是 IP 信誉不够，点击没用。
+之后：DMIT 的点击也认这个按钮（`fox.click_turnstile(button=True)`，BOIL/FAC 不变）；后备节点改用 Camoufox 探寻（用户 12-22：
+主力节点挂了说明 CF 变严了，顶上去的就用新浏览器），每个出口一份固定身份，时区跟出口所在地一致。当天实测 Camoufox
+AWS HK 点一次框 17 秒过，BestVM DE 5 秒过。
 
 **还没验证过的风险**：活动中途商家调高验证等级（BOIL 在 2026-11-27 黑五当天加过一次验证），旧通行证可能不认。程序会先重新认证一次，还不行就停 60 分钟，并把链接发给用户手动买。
 
