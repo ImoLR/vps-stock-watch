@@ -38,8 +38,9 @@ stock (a probe, the order page, the monitor or a DMIT post) or is bought, a
 ``gia_hunt`` window opens: right after the T1.WEE attempt, then every minute
 for 15 minutes, the buy line reads the PUBLIC store (cart.php, logged in),
 takes the Tokyo "Pro" (CN2 GIA) cards in stock, reads each one's annual price
-on its order page and orders ONE annual plan whose total is $228-248 (the
-nearest to $238). Unpaid order + TG invoice, like T1.WEE; its own marker
+on its order page and orders ONE annual plan whose total is at most $248
+(the nearest to $238; no lower limit since the same day, user: "nothing that
+good comes cheaper"). Unpaid order + TG invoice, like T1.WEE; its own marker
 (data/dmit_autobuy_gia_done.json): one only. In stock but priced outside
 the range: told once, not ordered. A product not in the public store is
 never ordered (hidden links: notify only).
@@ -154,7 +155,7 @@ DEFAULTS: Dict[str, Any] = {
         "name_keywords": ["tyo+pro", "tyo+gia", "tyo+cn2"],
         "cycle": "annually",
         "aim": 238.0,
-        "min_total": 228.0,
+        "min_total": 0.0,  # no lower limit (user, 12-22, was 228)
         "max_total": 248.0,
         "window_minutes": 15,
         "check_seconds": 60,
@@ -204,6 +205,10 @@ def gia_candidates(products: List[Any], hunt: Dict[str, Any], exclude_pid: int) 
         if keyword_hit(name, [str(value) for value in hunt["name_keywords"]]):
             out.append(product)
     return out[: int(hunt.get("max_candidates") or 4)]
+
+
+def price_range(low: float, high: float) -> str:
+    return "$%g–%g" % (low, high) if low > 0 else "≤ $%g" % high
 
 
 def gia_pick(prices: List[Tuple[Any, str, float]], hunt: Dict[str, Any]) -> Optional[Tuple[Any, str, float]]:
@@ -618,9 +623,9 @@ class DmitAutoBuyer:
         cycle = target.cycle
         price = parse_money(plans.get(cycle))
         if price is None or price > target.max_total or price < target.min_total:
-            self.notify("⚠️ <b>DMIT %s 年付价格 %s</b>，不在 $%g–%g 之内或没有年付，不下单。\n%s"
-                        % (html.escape(name), html.escape(str(plans.get(cycle))), target.min_total,
-                           target.max_total, url))
+            self.notify("⚠️ <b>DMIT %s 年付价格 %s</b>，不符合（要 %s）或没有年付，不下单。\n%s"
+                        % (html.escape(name), html.escape(str(plans.get(cycle))),
+                           price_range(target.min_total, target.max_total), url))
             return OrderResult.DROP
         self.page.evaluate(
             """(cycle) => { const s = document.querySelector('#inputBillingcycle');
@@ -818,10 +823,10 @@ class DmitAutoBuyer:
             self.gia_told = set()
             LOG.info("GIA hunt open for %s min (%s)", self.hunt["window_minutes"], why)
             self.gia_note = ("🔎 <b>DMIT T1.WEE 有货</b>（%s）\n接下来 %s 分钟每 %s 秒看一次公开商店的东京区，"
-                        "找%s（$%g–%g，CN2 GIA / Pro），有就下一单年付（不付款，发账单）。"
+                        "找%s（%s，CN2 GIA / Pro），有就下一单年付（不付款，发账单）。"
                         % (html.escape(why), self.hunt["window_minutes"], self.hunt["check_seconds"],
-                           html.escape(str(self.hunt["label"])), float(self.hunt["min_total"]),
-                           float(self.hunt["max_total"])))
+                           html.escape(str(self.hunt["label"])),
+                           price_range(float(self.hunt["min_total"]), float(self.hunt["max_total"]))))
 
     def gia_due(self) -> bool:
         if not self.gia_open() or time.monotonic() < self.gia_next:
@@ -886,8 +891,8 @@ class DmitAutoBuyer:
             key = "|".join(sorted(seen))
             if seen and key not in self.gia_told:
                 self.gia_told.add(key)
-                self.notify("🔎 DMIT 东京区有 CN2 GIA 有货，但年付不在 $%g–%g，不下单：\n%s"
-                            % (float(self.hunt["min_total"]), float(self.hunt["max_total"]),
+                self.notify("🔎 DMIT 东京区有 CN2 GIA 有货，但年付不符合（要 %s），不下单：\n%s"
+                            % (price_range(float(self.hunt["min_total"]), float(self.hunt["max_total"])),
                                "\n".join(html.escape(line) for line in seen)))
             return OrderResult.WAIT
         pid, name, price = pick

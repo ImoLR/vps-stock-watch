@@ -333,11 +333,14 @@ class GiaHuntTest(unittest.TestCase):
         found = gia_candidates(cards, self.hunt, 228)
         self.assertEqual([c.product_id for c in found], ["138", "300"])
 
-    def test_price_must_be_228_to_248_nearest_238(self):
-        from watcher.dmit_autobuy import gia_pick
+    def test_price_at_most_248_nearest_238_no_lower_limit(self):
+        from watcher.dmit_autobuy import gia_pick, price_range
 
-        self.assertEqual(gia_pick([(138, "a", 299.0), (300, "b", 249.0), (301, "c", 227.99)], self.hunt), None)
+        self.assertEqual(gia_pick([(138, "a", 299.0), (300, "b", 249.0)], self.hunt), None)
         self.assertEqual(gia_pick([(138, "a", 248.0), (300, "b", 236.0), (301, "c", 228.0)], self.hunt)[0], 300)
+        self.assertEqual(gia_pick([(138, "a", 299.0), (301, "c", 119.0)], self.hunt)[0], 301)  # cheaper is fine
+        self.assertEqual(price_range(0, 248), "≤ $248")
+        self.assertEqual(price_range(228, 248), "$228–248")
 
     def buyer(self, folder):
         from types import SimpleNamespace
@@ -362,7 +365,7 @@ class GiaHuntTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             buyer = self.buyer(folder)
-            self.assertEqual(buyer.hunt["min_total"], 228.0)  # defaults kept under a partial config
+            self.assertEqual(buyer.hunt["max_total"], 248.0)  # defaults kept under a partial config
             self.assertFalse(buyer.gia_due())
             buyer.start_gia_hunt("T1.WEE 下单页有货")
             self.assertEqual(buyer.told, [])  # nothing sent while T1.WEE is being ordered

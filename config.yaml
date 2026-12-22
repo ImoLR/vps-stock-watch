@@ -244,13 +244,14 @@ dmit_autobuy:
   # one out, maybe TYO.Pro.TINY; regular Pro.TINY is $29.90/month). Once
   # T1.WEE is in stock or bought: right after its attempt, then every 60 s
   # for 15 min, the buy line reads the PUBLIC store, opens the Tokyo "Pro"
-  # (CN2 GIA) cards in stock and orders ONE annual plan of $228-248 (nearest
-  # $238), unpaid + TG invoice. Outside the range: told once, no order. One
+  # (CN2 GIA) cards in stock and orders ONE annual plan of at most $248
+  # (nearest $238; no lower limit, user 12-22 evening: cheaper won't happen,
+  # these are dear), unpaid + TG invoice. Over $248: told once, no order. One
   # only (data/dmit_autobuy_gia_done.json). Hidden links never ordered.
   gia_hunt:
     enabled: true
     aim: 238
-    min_total: 228
+    min_total: 0
     max_total: 248
     window_minutes: 15
     check_seconds: 60
