@@ -517,7 +517,9 @@ class DmitAutoBuyer:
         return status
 
     def wait_challenge(self, seconds: float, page: Any = None) -> bool:
-        """Wait for Cloudflare's check page to go; its box is clicked if it stops."""
+        """Wait for Cloudflare's check page to go; its box is clicked if it stops.
+        Judged by the HTML as well as the title, as the probes are: the title
+        can look done while the check is still up (12-18)."""
         page = page or self.page
         # Camoufox moves the mouse like a person by itself; Chromium is glided there.
         clicker = TurnstileClicker(first=6.0, every=12.0, limit=3, move=page is not self.page or not self.fox,
@@ -525,7 +527,9 @@ class DmitAutoBuyer:
         deadline = time.monotonic() + seconds
         while True:
             try:
-                if not re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I):
+                text = page.content()
+                if not (re.search(r"just a moment|请稍候|請稍候", page.title() or "", re.I)
+                        or "_cf_chl_opt" in text or CHECK_PAGE.search(text[:3000])):
                     return True
                 clicker.maybe(page)
             except Exception:
@@ -554,14 +558,33 @@ class DmitAutoBuyer:
     def logged_in(self) -> bool:
         return bool(self.email) and self.email.lower() in self.body_text().lower()
 
+    def login_state(self, seconds: float = 15.0) -> Optional[bool]:
+        """True = our email shows, False = a login form shows, None = neither
+        within ``seconds``. Answers as soon as one shows (no delay when the
+        page is ready); 12-22 23:53 a single read right after Cloudflare's
+        check found a half-built client area and told a false login failure."""
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                if self.logged_in():
+                    return True
+                if self.page.locator('input[name="password"]').count():
+                    return False
+            except Exception:
+                pass  # navigating
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.5)
+
     def check_login(self) -> bool:
         """Open the client area; sign in if needed. Also notes the newest invoice."""
         self.goto(urljoin(self.base_url, "clientarea.php"))
-        if not self.logged_in():
+        state = self.login_state()
+        if not state:
             if not (self.email and self.password):
                 LOG.error("no DMIT login in %s", self.cfg["account_file"])
                 return False
-            if not self.page.locator('input[name="password"]').count():
+            if state is None:
                 self.save_debug("login-form-missing")
                 return False
             LOG.info("signing in to DMIT as %s", self.email)
@@ -578,7 +601,7 @@ class DmitAutoBuyer:
                 pass
             time.sleep(3)
             self.wait_challenge(30)
-            if "incorrect=true" in self.page.url or not self.logged_in():
+            if "incorrect=true" in self.page.url or not self.login_state(10):
                 self.save_debug("login-failed")
                 LOG.error("DMIT login failed (%s)", self.page.url)
                 return False
@@ -660,7 +683,7 @@ class DmitAutoBuyer:
             return self.order(why, dry_run, target)
         self._retried_cart = False
         self.goto(urljoin(self.base_url, "cart.php?a=checkout"))
-        if not self.logged_in():
+        if not self.login_state():
             LOG.warning("logged out at checkout; signing in again")
             self.login_ok = self.check_login()
             self.last_login_check = time.monotonic()

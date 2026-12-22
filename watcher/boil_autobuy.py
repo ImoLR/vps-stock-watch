@@ -2339,6 +2339,8 @@ class BoilAutoBuyer:
         try:
             page = chrome.page
             title, text, url = page.title(), page.content(), page.url
+            if page.evaluate("document.readyState") == "loading":
+                return  # half-built: a missing logout link means nothing yet
         except Exception:  # navigating
             return
         if not str(url).startswith(self.base_url):

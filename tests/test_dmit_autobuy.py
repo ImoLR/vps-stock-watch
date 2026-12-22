@@ -120,6 +120,40 @@ class WaitOrderPageTest(unittest.TestCase):
         self.assertIn("Out of Stock", text)
 
 
+class LoginStateTest(unittest.TestCase):
+    """12-22 23:53: the client area read once, half-built after Cloudflare's
+    check, gave a false "login failed"."""
+
+    class Page:
+        def __init__(self, bodies, form=False):
+            self.bodies, self.form = list(bodies), form
+
+        def inner_text(self, _selector):
+            return self.bodies.pop(0) if len(self.bodies) > 1 else self.bodies[0]
+
+        def locator(self, _selector):
+            return mock.Mock(count=lambda: 1 if self.form else 0)
+
+    def state(self, page, seconds=5.0):
+        from watcher.dmit_autobuy import DmitAutoBuyer
+
+        buyer = DmitAutoBuyer.__new__(DmitAutoBuyer)
+        buyer.chrome, buyer.email = mock.Mock(page=page), "me@example.com"
+        clock = Clock()
+        with mock.patch("watcher.dmit_autobuy.time.monotonic", clock), \
+                mock.patch("watcher.dmit_autobuy.time.sleep", lambda s: setattr(clock, "now", clock.now + s)):
+            return buyer.login_state(seconds)
+
+    def test_waits_for_the_page_to_show_the_email(self):
+        self.assertTrue(self.state(self.Page(["", "", "Client Area me@example.com"])))
+
+    def test_login_form_means_logged_out(self):
+        self.assertFalse(self.state(self.Page([""], form=True)))
+
+    def test_neither_in_time(self):
+        self.assertIsNone(self.state(self.Page([""])))
+
+
 class ProbeGroupTest(unittest.TestCase):
     def test_three_exits_take_turns_each_ip_within_its_gap(self):
         probes, clock, told = group(rng=__import__("random").uniform)
