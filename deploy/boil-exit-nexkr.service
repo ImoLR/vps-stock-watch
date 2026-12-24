@@ -1,0 +1,15 @@
+[Unit]
+Description=SOCKS exit for boil-autobuy-e, lottery account E: SSH -D to NexKR (KT Korea, fixed IPv4 218.50.130.172, no IPv6): account E's only exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Key restricted on NexKR (production FLVX landing node) to cloud.boil.network:443
+# and challenges.cloudflare.com:443 (the browser's Cloudflare check), like PQS.
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1102 -i /root/.ssh/id_ed25519_boil_e -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=boil-nexkr -o StrictHostKeyChecking=yes -o CheckHostIP=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@218.50.130.172
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

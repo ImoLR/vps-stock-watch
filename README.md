@@ -1100,6 +1100,12 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
 - **抽奖号 D 号（2026-12-15 起，用户）**：另一位同事自己的账号（他自己充值），和 C 号一样只买盲盒、Camoufox（自己的固定身份
   `data/boil_d_profile.fox.json`）、休眠，`wake_slot` 3。出口是 TCS SeedNet 那台（`boil-egress` → :1082，BOIL 看到 IPv4，
   12-15 是 123.204.5.219），只给 D 用，没有备用。`boil-autobuy-d.service` = `--account d`，登录在 `data/boil_d_account.env`（不进 git）。
+- **抽奖号 E 号（2026-12-24 起，用户）**：第三位同事自己的账号，2026-12-20 经 NexKR 用 Camoufox 注册（身份 `data/boil_e_profile.fox.json`
+  就是注册时抽的那份），12-24 他用 USDT（Polygon）充到 $111。和 C/D 一样只买盲盒、Camoufox、休眠，`wake_slot` 4（D 之后再晚 5–15 秒），
+  TG 前缀 `[E号]`。出口只走 NexKR（KT 韩国，固定 IPv4 218.50.130.172，没有 IPv6）：`boil-exit-nexkr.service` → :1102，
+  只给 E 用，没有备用（用户：E 只能从这个 IP 登录）。NexKR 是线上 FLVX 落地机，所以 key（newbox104 的 `id_ed25519_boil_e`）跟 PQS 一样
+  限制成只能连 `cloud.boil.network:443` 和 `challenges.cloudflare.com:443`；NexKR 的 fail2ban 白名单加了 newbox104
+  （备份 `*.bak-20261224-boil-e`）。`boil-autobuy-e.service` = `--account e`，登录在 `data/boil_e_account.env`（不进 git）。
 - **触发要发给每个账号（用户 2026-12-15 提醒）**：加账号时要把它的 `trigger_dir` 同时加进 TG 中继（`fac_tg_watch` 的 BOIL relay）
   和 `boilcloud_sale` 的 `autobuy_trigger_dir` 列表，然后重启 fac-tg-watch 和 vps-stock-watch；
   测试 `test_every_account_gets_every_trigger_in_the_real_config` 会检查真实 config.yaml，漏了就失败。

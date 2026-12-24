@@ -77,10 +77,10 @@ fac_tg_watch:
       link_hosts: [cloud.boil.network]
       # Boil, the shop account and the two support accounts the channel names.
       staff_usernames: [zby88zby, BoilCloud, McDonalds_Boil, mafumafu_i]
-      # One queue per BOIL account (2026-12-11): A, B; C and D since 2026-12-15.
+      # One queue per BOIL account (2026-12-11): A, B; C and D since 2026-12-15; E since 2026-12-24.
       # Every account must be listed here AND under boilcloud_sale below, or a
       # TG link reaches only some of them (user, 2026-12-15).
-      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers]
+      autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers, data/autobuy/boil_e_triggers]
       # 2026-11-24 (user): promo codes from the channel or staff are used by
       # boil-autobuy; such a post wakes it even without a shop link.
       promo_words: [優惠碼, 优惠码, 折扣碼, 折扣码, 優惠代碼, 优惠代码, 促銷代碼, 促销代码, 促銷碼, 促销码, promo code, coupon]
@@ -463,6 +463,33 @@ boil_autobuy:
       dormant: true
       wake_slot: 3  # 5-15 s after C
       backup_exits: []
+    # Lottery account E (user, 2026-12-24; a third coworker's own account,
+    # registered 2026-12-20 through NexKR, topped up to $111 by them; login in
+    # data/boil_e_account.env, never in git): box only, like C and D. Camoufox
+    # with the identity drawn at registration (data/boil_e_profile.fox.json).
+    # Exit: NexKR (KT Korea, fixed IPv4 218.50.130.172, no IPv6),
+    # boil-exit-nexkr.service :1102, its alone, no backup (user, 2026-12-20:
+    # never log E in from anywhere else).
+    e:
+      label: E号
+      targets:
+        - {key: luckybox, label: 盲盒, include: [盲盒, lucky box, luckybox, 福袋], name_exclude: [], ipv4_rule: false, by_total: true, need_balance: true}
+      account_file: data/boil_e_account.env
+      cookie_file: data/boil_e_cookies.json
+      marker_file: data/boil_e_autobuy_done.json
+      promo_file: data/autobuy/boil_e_promo.json
+      trigger_dir: data/autobuy/boil_e_triggers
+      browser_profile: data/boil_e_profile
+      browser_port: 9310
+      clearance_file: data/boil_e_clearance.json
+      order_mode: camoufox
+      order_spacing_seconds: [0.3, 0.8]
+      configure_spacing_seconds: [1.0, 2.0]
+      proxy: socks5://127.0.0.1:1102
+      exit_name: nexkr
+      dormant: true
+      wake_slot: 4  # 5-15 s after D
+      backup_exits: []
 
 # The voice service (stt-gw, ~2 GB) is stopped while a BOIL sale runs so the
 # buyers' browsers have the memory, and started again once the sale is over:
@@ -626,7 +653,7 @@ providers:
     enabled: true
     base_url: https://cloud.boil.network/
     categories: [festive-offer]
-    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers]  # accounts A, B, C, D (also the TG relay above)
+    autobuy_trigger_dir: [data/autobuy/boil_triggers, data/autobuy/boil_b_triggers, data/autobuy/boil_c_triggers, data/autobuy/boil_d_triggers, data/autobuy/boil_e_triggers]  # accounts A-E (also the TG relay above)
     # Probe group (user, 2026-12-07): exits take turns, each IP polls every
     # 5 min (probe_exit_gap_seconds). 2026-12-18 (user): three exits, so the
     # page is read every 100 s (was two, every 2.5 min); BestVM HK 标准 moved
