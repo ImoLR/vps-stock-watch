@@ -964,7 +964,9 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   登录检查遇到 403 也一样（以前会让进程崩溃重启）。
 - 出口：抢购程序和 `boilcloud_sale` 都走 `proxy: socks5://127.0.0.1:1082` = `boil-egress.service`（ssh -D 到 TCS SeedNet
   `tcsseednet.imgamer.top`，动态 IP，被拉黑可以换 IP；那边的 key 限定只能转发到 `cloud.boil.network:443`，不能登录）。
-  隧道断了（连不上代理、请求还没发出去）就改从 AWS 直连 10 分钟（`direct_fallback_minutes`），并发一次 TG。
+  隧道断了（连不上代理、请求还没发出去）：这条出口算断 10 分钟（`tunnel_down_minutes`），有备用出口的号改走下一条；
+  **没有就报错停在那，绝不从本机直连**（每个号只走自己的 IP，用户 12-20；2026-12-26 04:34 旧的「直连 10 分钟」让 B 号从
+  newbox104 洛杉矶 IP 登录了 BOIL，当天删掉）。发一次 TG「出口不通，这个号抢不了」（同一条出口 30 分钟内不重复）。
   结账 POST 如果中途断开，不重发（可能已经到了 BOIL，交给结账自己的账单检查）。监控（2026-12-07 起）改走探寻组，见上面 `boilcloud_sale` 一节。
 - 纯 HTTP（requests），不开浏览器：WHMCS 登录页没有验证码（`recaptchaSiteKey` 为空）。登录状态
   存在 `data/boil_cookies.json`，账号在 `data/boil_account.env`（`BOIL_EMAIL`/`BOIL_PASSWORD`），都是 0600、
@@ -1169,8 +1171,20 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   （45.78.30.28 → 156.224.29.157），节点本身没变。`tw-sub-refresh.timer` 每 6 小时（03:20、09:20、15:20、21:20；用户 12-17：3 小时太勤了）跑 `watcher/tw_sub_refresh.py`：拉订阅
   （链接在 `data/tw_sub/sub.url`，不进 git），节点的入口地址 / UUID / path 变了就改 `/etc/boil-exit-tw61/config.json`（先备份）、
   重启、测试；测试走 1.1.1.1，不碰 BOIL（B 号休眠）。节点没了或出口不是 61.61.100.10，就一个一个试订阅里的其他节点（隔 3 秒），
-  找到出口是 61.61.100.10 的就换过去。TG：09:20 那次发每日小结，改了东西或修不好时马上发（03:20 那次只记日志，修不好除外）。
+  找到出口是 61.61.100.10 的就换过去。TG：09:20 那次发每日小结，改了东西时发（03:20 那次只记日志）。
+  **任何失败马上发 TG，半夜也发**（订阅拉不下来 / 空的 / 3 天内到期 / 流量超过 90%、新配置换不上、出口测试不通过、程序本身出错）；同一个问题
+  12 小时内不重复（`problem_repeat_hours`），好了再发一条 ✅。订阅拉不下来或是空的会提醒找朋友要新的订阅地址。
+  （12-21 09:22 订阅里 TW-4789 变了，新配置临时文件叫 `config.new`，xray 按扩展名认格式、不认，每 6 小时失败一次，
+  连续 5 天没人知道，12-26 BOIL 叫醒时 B 号出口是死的；现在临时文件叫 `config.new.json`。）
   每次结果记在 `data/tw_sub/history.jsonl`，用来看订阅一般什么时候变。
+- **每日出口检查（2026-12-26 起，用户）**：`exit-check.timer` 每天 06:10（04:00 各出口换 IP 之后）跑 `watcher/exit_check.py`
+  （config `exit_check`）：每个 SOCKS 出口真的经隧道发一个请求到 Cloudflare 的 trace 页（抢购线和 DMIT 用
+  `challenges.cloudflare.com`，BOIL 探寻组的钥匙只放行 BOIL，用 `cloud.boil.network/cdn-cgi/trace`，不登录、不开 BOIL 页面），
+  一个一个来、隔 1 秒，一天约 30 个请求。查：通不通、抢购线是不是 IPv4（IPv6 备用必须是 IPv6）、固定 IP 的出口
+  （`expect_ip`：tw61 = 61.61.100.10、nexkr = 218.50.130.172）IP 对不对、有没有两个 BOIL 账号用到同一个 IP。
+  有问题的 5 分钟后再查一次，还不行就发 TG；全部正常只记日志，结果写在 `data/exit_check.json`。
+  抢购程序自己每分钟只看本地端口（xray 的端口隧道死了也照样开着，12-26 tw61 就是这样），所以要这一项真的走一趟。
+  手动：`.venv/bin/python -m watcher.exit_check --list`（列出会查哪些）/ `--no-notify`。
 - **抢购时停语音服务（2026-12-17 起，用户）**：newbox104 上的语音服务 `stt-gw`（约 2 GB）在抢购时停掉，给各账号的浏览器腾内存，
   抢完再开回来，两次都发 TG（🔇 / 🔊）。由 `boil-voice-guard.service`（`watcher/voice_guard.py`，config `voice_guard`）负责，
   只读警戒窗口文件和各账号的状态文件（账号把手上的开抢链接写进状态的 `armed`），不碰 BOIL。

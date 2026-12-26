@@ -655,8 +655,8 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(session.identity_file, Path(str(Path(tmp) / "c_profile") + ".fox.json"))
             self.assertEqual((session.os_name, session.locale, session.timezone), ("windows", "zh-TW", "Asia/Taipei"))
             self.assertEqual(session.humanize_seconds, 0.7)
-            buyer.direct_until = time.monotonic() + 60  # main tunnel down: straight from this host
-            self.assertEqual(buyer.new_browser("p", 0, buyer.main_exit).proxy, "")
+            buyer.main_exit.down_until = time.monotonic() + 60  # tunnel down: still never straight from this host
+            self.assertEqual(buyer.new_browser("p", 0, buyer.main_exit).proxy, "socks5://127.0.0.1:1091")
             # Box only: nothing is kept back for SeedNet.
             self.assertEqual(buyer.reserve_for(box, 111.0, 115.0, BASE + "store/festive-offer/x", None), 0.0)
             args.order_mode = "firefox"
@@ -984,28 +984,28 @@ class BuyerTest(unittest.TestCase):
             buyer.poll_armed()
             self.assertNotIn(link, buyer.armed)
 
-    def test_tunnel_down_goes_direct_but_never_resends_a_checkout(self):
+    def test_tunnel_down_never_goes_direct_nor_resends_a_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             site = FakeSite()
             buyer = self.buyer(tmp, site)
             buyer.session.proxies = {"https": "socks5h://127.0.0.1:1082"}
-            refused = ba.requests.ConnectionError(SimpleNamespace(reason=ba.NewConnectionError(None, "refused")))
-
-            def flaky(method, url, **kwargs):
-                if "proxies" not in kwargs:
-                    raise refused
-                return site.request(method, url, **kwargs)
-
-            buyer.session.request = mock.Mock(side_effect=flaky)
-            page = buyer.request("GET", "clientarea.php")
-            self.assertIn("logout", page.text)
-            self.assertIn("隧道不通", buyer.sent[0])
-            self.assertEqual(buyer.session.request.call_args.kwargs["proxies"], {"http": None, "https": None})
-            # Direct for a while, without trying the tunnel first.
-            buyer.request("GET", "clientarea.php")
-            self.assertEqual(buyer.session.request.call_count, 3)
+            # 2026-12-26: the xray exit tw61 reset every TLS handshake.
+            reset = ba.requests.ConnectionError("Connection aborted.", ConnectionResetError(104, "reset by peer"))
+            buyer.session.request = mock.Mock(side_effect=reset)
+            with self.assertRaises(ba.requests.ConnectionError):
+                buyer.request("GET", "clientarea.php")
+            for call in buyer.session.request.call_args_list:
+                self.assertNotIn("proxies", call.kwargs)  # never straight from this host
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertIn("不会改从本机直连", buyer.sent[0])
+            self.assertGreater(buyer.main_exit.down_until, time.monotonic())
+            # Still through the tunnel next time; the TG is not sent again.
+            with self.assertRaises(ba.requests.ConnectionError):
+                buyer.request("GET", "clientarea.php")
+            self.assertEqual(buyer.session.request.call_count, 2)
+            self.assertEqual(len(buyer.sent), 1)
+            self.assertNotIn("proxies", buyer.session.request.call_args.kwargs)
             # A checkout cut off mid-way is not sent again.
-            buyer.direct_until = float("-inf")
             buyer.session.request = mock.Mock(side_effect=ba.requests.ConnectionError("reset by peer"))
             with self.assertRaises(ba.requests.ConnectionError):
                 buyer.request("POST", "cart.php?a=checkout", data={})
@@ -1175,7 +1175,6 @@ class BuyerTest(unittest.TestCase):
             self.assertEqual(buyer.exit.name, "bv")
             self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
             self.assertFalse(buyer.exit_ok(buyer.exits[1]))
-            self.assertEqual(buyer.direct_until, float("-inf"))  # the main route is untouched
 
     def test_renewal_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1430,7 +1429,6 @@ class BuyerTest(unittest.TestCase):
                 buyer.request("GET", "clientarea.php")
             self.assertIn("logout", buyer.request("GET", "clientarea.php").text)
             self.assertEqual(buyer.main_exit.name, "dw")
-            self.assertEqual(buyer.direct_until, float("-inf"))
             self.assertIn("隧道不通", buyer.sent[0])
 
     def test_tunnel_down_ten_minutes_tells_once_then_says_back(self):

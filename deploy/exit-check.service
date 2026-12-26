@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily check of every SOCKS exit (BOIL buy lines, DMIT, BOIL probes): one Cloudflare trace request through each, TG on problems (watcher.exit_check)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/root/projects/vps-stock-watch/vps-stock-watch
+EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
+ExecStart=/root/projects/vps-stock-watch/vps-stock-watch/.venv/bin/python -m watcher.exit_check --config /root/projects/vps-stock-watch/vps-stock-watch/config.yaml
+# ~30 exits a second apart, plus one 5-minute wait to look at failed ones again.
+TimeoutStartSec=20min
+PrivateTmp=true

@@ -193,8 +193,11 @@ DEFAULTS: Dict[str, Any] = {
     # this long (no second order meanwhile), then given up.
     "pay_retry_seconds": 120,
     "rush_spacing_seconds": 1.0,
-    # The tunnel is down: straight from this host for this long.
-    "direct_fallback_minutes": 10,
+    # A tunnel that failed a request counts as down this long (the account
+    # goes on through its next exit if it has one). Never straight from this
+    # host: each account only ever uses its own exits (user, 2026-12-20; on
+    # 2026-12-26 04:34 the old fallback logged account B in from the LA box).
+    "tunnel_down_minutes": 10,
     # Every exit's local SOCKS port is looked at this often (no request
     # leaves the box); one down this long gets a TG, and another when it is
     # back. In the quiet hours only logged; still down when they end -> TG
@@ -434,7 +437,8 @@ class Exit:
         self.told_blocked = float("-inf")   # monotonic: last Telegram about that
         self.tunnel_lost: Optional[float] = None  # monotonic: its SOCKS port stopped answering
         self.told_tunnel = False                  # TG sent for that
-        self.ip = ""                      # the IP Cloudflare saw when the browser passed
+        self.told_dead = float("-inf")            # monotonic: last TG "no exit left, not going direct"
+        self.ip = ""                    # the IP Cloudflare saw when the browser passed
         self.told_family: set = set()     # IP mix-ups already sent to Telegram
         try:
             saved = json.loads(path.read_text("utf-8"))
@@ -1147,7 +1151,6 @@ class BoilAutoBuyer:
         self.last_login_check = float("-inf")
         self.wake_login, self.wake_login_next = False, float("-inf")  # a sale signal: ready exits log in
         self.blocked_until = float("-inf")
-        self.direct_until = float("-inf")
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
         self.quiet = False
         self.next_tunnel_check = float("-inf")
@@ -1256,10 +1259,10 @@ class BoilAutoBuyer:
     def new_browser(self, profile: str, port: int, exit_: Exit, playwright: Any = None) -> Any:
         """A browser (not started) going out through ``exit_``: Chromium with
         a PAC (only BOIL and Cloudflare's challenge host go through the
-        tunnel), or Camoufox through the tunnel; straight from this host while
-        the main tunnel is down (direct_until). ``playwright``: the one the
+        tunnel), or Camoufox through the tunnel; never straight from this
+        host, even with the tunnel down. ``playwright``: the one the
         buy and standby browsers share (one per thread)."""
-        proxy = exit_.proxy if exit_.proxy and not (exit_.main and time.monotonic() < self.direct_until) else ""
+        proxy = exit_.proxy
         extra = {"playwright": playwright} if playwright is not None else {}
         if self.fox:
             from .fox import FoxSession
@@ -1659,15 +1662,13 @@ class BoilAutoBuyer:
         return response
 
     def _send(self, session: requests.Session, method: str, url: str, **kwargs: Any) -> requests.Response:
-        """Through ``proxy``; if the tunnel is down, straight from this host for
-        ``direct_fallback_minutes``. A block page never switches the route.
-        A backup exit whose tunnel is down: the next exit instead."""
-        direct = {"http": None, "https": None}
+        """Through ``proxy``; if the tunnel is down, through the account's next
+        exit, and with none left the error stands: never straight from this
+        host (user, 2026-12-20: an account only ever uses its own exits). A
+        block page never switches the route."""
         if not session.proxies:
             return session.request(method, url, **kwargs)
         backup = session is self.session and not self.exit.main
-        if time.monotonic() < self.direct_until and not backup:
-            return session.request(method, url, proxies=direct, **kwargs)
         try:
             return session.request(method, url, **kwargs)
         except requests.ConnectionError as exc:
@@ -1677,7 +1678,7 @@ class BoilAutoBuyer:
                 before = self.exit
                 self.exit_down(exc)
                 self.moved_on(before, "隧道不通")
-            minutes = float(self.cfg["direct_fallback_minutes"])
+            minutes = float(self.cfg["tunnel_down_minutes"])
             main = self.main_exit
             main.down_until = time.monotonic() + minutes * 60
             before = self.exit
@@ -1688,12 +1689,14 @@ class BoilAutoBuyer:
                 if session is self.session:
                     self.moved_on(before, "隧道不通")
                 return self._send(session, method, url, **kwargs)
-            main.down_until = float("-inf")
-            self.direct_until = time.monotonic() + minutes * 60
-            LOG.warning("tunnel down (%s): direct for %g min", type(exc).__name__, minutes)
-            self.notify("⚠️ <b>BOIL 隧道不通</b>（%s）\n接下来 %g 分钟改从本机直连 BOIL。"
-                        % (html.escape(type(exc).__name__), minutes))
-            return session.request(method, url, proxies=direct, **kwargs)
+            LOG.warning("tunnel down (%s): exit %s, no other exit, not going direct",
+                        type(exc).__name__, main.name)
+            if time.monotonic() - main.told_dead > 30 * 60:
+                main.told_dead = time.monotonic()
+                self.notify("⚠️ <b>BOIL 出口 %s 不通</b>（%s）\n这个号没有别的出口，也不会改从本机直连"
+                            "（每个号只走自己的 IP）：出口修好之前这个号抢不了。"
+                            % (html.escape(main.name), html.escape(type(exc).__name__)))
+            raise
 
     # -- Cloudflare clearance ------------------------------------------------
     def challenged(self, url: str, public: bool, rounds: int = 1) -> None:
@@ -1741,7 +1744,7 @@ class BoilAutoBuyer:
     def exit_down(self, exc: Exception) -> None:
         """The current backup's tunnel is down: the next exit, else the main one."""
         exit_ = self.exit
-        exit_.down_until = time.monotonic() + float(self.cfg["direct_fallback_minutes"]) * 60
+        exit_.down_until = time.monotonic() + float(self.cfg["tunnel_down_minutes"]) * 60
         LOG.warning("exit %s tunnel down (%s)", exit_.name, type(exc).__name__)
         if not self.next_exit(exit_):
             self.use_exit(self.main_exit)

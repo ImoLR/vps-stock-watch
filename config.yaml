@@ -514,6 +514,15 @@ tw_sub_refresh:
   node: TW-4789
   want_ip: 61.61.100.10
 
+# Daily exit check (user, 2026-12-26; watcher.exit_check, exit-check.timer
+# 06:10 TW, after the 04:00 IP changes): one Cloudflare trace request through
+# every SOCKS exit (BOIL buy lines, DMIT, BOIL probes; never a BOIL page),
+# IPv4 on the buy lines, fixed IPs below, no two BOIL accounts on one IP.
+# Problems (checked again after 5 min) -> TG; all good -> log only.
+exit_check:
+  enabled: true
+  expect_ip: {tw61: 61.61.100.10, nexkr: 218.50.130.172}
+
 suspicious_keywords:
   - test
   - beta
