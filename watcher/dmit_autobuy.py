@@ -304,7 +304,7 @@ class ProbeGroup:
                 "".join(label(item) for item in crew), len(spare))
         if crew:
             return "暂时只剩%s，它每 4.5–6 分钟查一次。" % label(crew[0])
-        return "探寻节点全部不通，TYO.T1.WEE 暂时查不到，只能靠 30 分钟监控和 DMIT 的 TG 频道。"
+        return "探寻节点全部不通，TYO.T1.WEE 暂时查不到，只能靠 DMIT 的 TG 频道。"
 
     def due_in(self) -> float:
         return max(0.0, self.next_round - self.clock())

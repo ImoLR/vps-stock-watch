@@ -556,9 +556,13 @@ providers:
   # sells another product (DMIT moves plans to new PIDs, e.g. Victoria v2).
   # Nathan (弥敦道) is not sold publicly; no PID known. PIDs from @dmitnews
   # short links (act.dmithost.net), resolved 2026-11-09.
+  # Paused since 2026-12-27 (user): not needed; the DMIT buyer's probe group,
+  # its buy line and the DMIT TG channels (fac_tg_watch) cover TYO T1.WEE.
+  # Its 马年 egress (dmit-egress :1081) stays: it is the buyer's buy line.
+  # watch_pids still feed fac_tg_watch's watched_pids_from: dmit.
   - name: dmit
     type: dmit
-    enabled: true
+    enabled: false
     # 11-09: dmit.io Cloudflare blocks the AWS HK IP -> egress via Boil Hinet 马年 (dmit-egress.service, ssh -D)
     proxy: socks5://127.0.0.1:1081
     interval_seconds: 1800
@@ -790,7 +794,9 @@ providers:
     timeout_seconds: 30
     retry_attempts: 2
     retry_backoff_seconds: 1
-    minimum_categories: 2
+    # Since 2026-12-19 the store lists only IEPL (the socks5 "开发中禁止购买"
+    # group was taken down), so one category is a normal page.
+    minimum_categories: 1
     max_categories: 100
     max_backoff_seconds: 1800
     order_page_refresh_seconds: 1800

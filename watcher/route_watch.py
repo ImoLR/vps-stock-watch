@@ -269,22 +269,30 @@ class MisakaRouteWatcher:
                         )
                         node_snapshots[self.route_key(node, target)] = snapshot
                 except RouteWatchError as exc:
-                    if not node.get("official_ipv4"):
-                        raise
-                    # A subnet-fallback probe that cannot measure (TW 232 on
-                    # 12-07: ping.sx fails the task at once) only skips its region.
+                    # A probe that cannot measure only skips its region: TW 232
+                    # on 12-07 (subnet fallback, ping.sx fails the task at once),
+                    # and again from 12-23 when Misaka listed .130 as a speedtest
+                    # again; the old raise stopped JP + HK for 4 days (12-27).
                     country = str(node.get("country_code"))
                     LOG.warning("Misaka Route Watch skipped %s: %s", country, exc)
                     self.subnet_regions.pop(country, None)
-                    self.skipped_regions[country] = (
-                        "old probe %s (%s) cannot measure (%s); Misaka speedtest IPv4 is %s"
-                        % (
+                    if node.get("official_ipv4"):
+                        reason = (
+                            "old probe %s (%s) cannot measure (%s); Misaka speedtest IPv4 is %s"
+                            % (
+                                node.get("id"),
+                                node.get("test_ipv4"),
+                                exc,
+                                ", ".join(node["official_ipv4"]),
+                            )
+                        )
+                    else:
+                        reason = "probe %s (%s) cannot measure (%s)" % (
                             node.get("id"),
                             node.get("test_ipv4"),
                             exc,
-                            ", ".join(node["official_ipv4"]),
                         )
-                    )
+                    self.skipped_regions[country] = reason
                     continue
                 snapshots.update(node_snapshots)
                 measured.append(node)
