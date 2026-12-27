@@ -1110,6 +1110,31 @@ def format_route_region_fallback_over(country: str, since: Optional[str]) -> str
     )
 
 
+def format_route_latency(items: List[Any], threshold: float, confirm: int, low: bool) -> str:
+    """``items``: (node, target, snapshot) of routes that crossed ``threshold``."""
+    from .route_watch import premium_networks
+
+    regions = "、".join(sorted({_region_name(str(node.get("country_code"))) for node, _t, _s in items}))
+    if low:
+        lines = ["<b>⚡ Misaka %s延迟低于 %.0f ms</b>" % (html.escape(regions), threshold), ""]
+    else:
+        lines = ["<b>Misaka %s延迟回到 %.0f ms 以上</b>" % (html.escape(regions), threshold), ""]
+    for node, target, snapshot in items:
+        lines.append("%s · %s：%s%s" % (
+            html.escape(_operator_name(target.get("operator"))),
+            html.escape(_direction(node).split("（")[0]),
+            _rtt(snapshot.get("destination_rtt_ms")),
+            "（连续 %d 次）" % confirm if low else "",
+        ))
+        if node.get("direction") == "inbound":
+            lines.append("　大陆测试点：%s" % html.escape(str(snapshot.get("source_label") or "未知")))
+        lines.append("　路径：%s" % html.escape(_route_path(snapshot)))
+        lines.append("　精品线路：%s" % html.escape("、".join(premium_networks(snapshot)) or "无"))
+    if low:
+        lines.extend(["", "可能换成了全程优质线路（GIA），值得看看。"])
+    return "\n".join(lines)
+
+
 def _direction(node: Dict[str, Any]) -> str:
     if node.get("direction") == "inbound":
         return "去程（中国大陆 → Misaka，Globalping 大陆测试点）"

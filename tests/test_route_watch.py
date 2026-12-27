@@ -883,6 +883,29 @@ class RouteGlobalpingTests(unittest.TestCase):
         self.assertEqual(len(self.messages), 1)  # only the fallback notice
         self.assertNotIn("AS4809", self.store.data["routes"][key]["baseline"]["normalized_asn_path"])
 
+    def test_tw_latency_under_100_is_told_after_two_runs_and_when_back(self):
+        self.config["latency_alert"] = {"regions": ["TW"], "threshold_ms": 100, "confirmation_count": 2}
+        self.assertTrue(self.watcher.run_cycle())  # 30 ms once: not yet
+        self.assertEqual(len(self.messages), 1)  # the fallback notice
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("台湾延迟低于 100 ms", self.messages[1])
+        self.assertIn("CN2", self.messages[1])
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        original = self.gp.get
+
+        def slow(url, timeout=None):
+            response = original(url, timeout)
+            for hop in response._value["results"][0]["result"]["hops"]:
+                hop["timings"] = [{"rtt": 180.0}]
+            return response
+
+        self.gp.get = slow
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn("回到 100 ms 以上", self.messages[2])
+
     def test_outage_reminder_every_12_hours(self):
         self.watcher.discover_nodes = lambda: (_ for _ in ()).throw(RouteWatchError("ping.sx down"))
         for _ in range(3):

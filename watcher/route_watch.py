@@ -391,6 +391,7 @@ class MisakaRouteWatcher:
                 if matched:
                     messages.append(format_route_region_matched(country, entry, matched))
             messages.extend(self._change_messages(changes, targets))
+            messages.extend(self._latency_messages())
             for message in messages:
                 self._send(message)
             LOG.info(
@@ -1024,6 +1025,51 @@ class MisakaRouteWatcher:
         for (_node_id, operator), group in groups.items():
             total = sum(1 for target in targets if target["operator"] == operator)
             messages.append(format_route_changes(group, total))
+        return messages
+
+    def _latency_messages(self) -> List[str]:
+        """Low-latency alert (user, 2026-12-27): when a route of a watched
+        region drops below ``threshold_ms`` for ``confirmation_count``
+        measurements in a row, tell it once (the line may have become full
+        GIA/CTG without the ASN path showing it); tell again when it is back
+        above. HK is already under 100 ms on plain lines, so TW only."""
+        config = self.config.get("latency_alert") or {}
+        regions = {str(value).upper() for value in config.get("regions") or []}
+        if not regions:
+            return []
+        threshold = float(config.get("threshold_ms", 100))
+        confirm = int(config.get("confirmation_count", 2))
+        nodes = self.store.data.get("nodes") or {}
+        targets = self.store.data.get("targets") or {}
+        low: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+        back: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+        for _key, route in sorted((self.store.data.get("routes") or {}).items()):
+            node = nodes.get(str(route.get("node_id"))) or {}
+            snapshot = route.get("current") or {}
+            if node.get("skipped") or str(node.get("country_code")) not in regions:
+                continue
+            if route.get("last_success_at") != self.store.data.get("last_success_at"):
+                continue  # not measured this cycle
+            target = targets.get(str(route.get("target_id"))) or {}
+            state = route.setdefault("low_latency", {"count": 0, "alerted_at": None})
+            rtt = snapshot.get("destination_rtt_ms")
+            if isinstance(rtt, (int, float)) and rtt < threshold:
+                state["count"] = int(state.get("count", 0)) + 1
+                if state["count"] >= confirm and not state.get("alerted_at"):
+                    state["alerted_at"] = utc_now()
+                    low.append((node, target, snapshot))
+            else:
+                if state.get("alerted_at"):
+                    back.append((node, target, snapshot))
+                state.update({"count": 0, "alerted_at": None})
+        self.store.save()
+        from .telegram import format_route_latency
+
+        messages = []
+        if low:
+            messages.append(format_route_latency(low, threshold, confirm, low=True))
+        if back:
+            messages.append(format_route_latency(back, threshold, confirm, low=False))
         return messages
 
     def _globalping_regions(self) -> List[str]:
