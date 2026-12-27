@@ -1,6 +1,8 @@
 poll_interval_seconds: 60
 state_path: data/state.json
 outage_alert_after_seconds: 3600
+# 2026-12-27 (user): an outage already told is told again this often while it lasts.
+outage_repeat_hours: 12
 
 route_watch:
   enabled: true
@@ -29,6 +31,32 @@ route_watch:
   asn_timeout_seconds: 5
   minimum_asn_enrichment_ratio: 0.6
   confirmation_count: 2
+  # 2026-12-27 (user): a lasting outage or a region still skipped is told
+  # again this often (one TG on 12-23, then 4 silent days).
+  alert_repeat_hours: 12
+  # 2026-12-27 (user): ping.sx's TW probes 232 (.130) and 233 (.131) fail
+  # every MTR. A region listed here whose ping.sx probe is skipped or cannot
+  # measure is traced the other way: a Globalping probe of each target's
+  # carrier in mainland China -> Misaka's official speedtest IPv4 of the
+  # region (去程; own baselines; TG on the switch and the switch back). The
+  # probe of the last run is reused; another probe only moves the baseline.
+  # 3 MTRs per cycle to Globalping, none to Misaka; ~5 s apart.
+  globalping:
+    regions: [TW]
+    api: https://api.globalping.io/v1
+    request_spacing_seconds: 5
+    poll_seconds: 4
+    sources:
+      telecom_guangdong:
+        - {country: CN, asn: 4134, city: Dongguan}
+        - {country: CN, asn: 4134}
+      unicom_guangdong:
+        - {country: CN, asn: 17623}
+        - {country: CN, asn: 4837}
+      mobile_guangdong:
+        - {country: CN, asn: 9808, city: Guangzhou}
+        - {country: CN, asn: 56040}
+        - {country: CN, asn: 9808}
   targets:
     - id: telecom_guangdong
       operator: China Telecom

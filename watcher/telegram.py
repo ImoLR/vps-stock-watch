@@ -819,11 +819,12 @@ def format_change(change: Change, suspicious_keywords: Iterable[str]) -> str:
 
 
 def format_provider_outage(
-    name: str, last_success: Optional[str], error: Optional[str]
+    name: str, last_success: Optional[str], error: Optional[str], reminder: bool = False
 ) -> str:
     return "\n".join(
         [
-            "<b>⚠️ %s 监控异常</b>" % html.escape(_provider_name(name)),
+            "<b>⚠️ %s 监控%s</b>"
+            % (html.escape(_provider_name(name)), "仍然异常（每 12 小时提醒）" if reminder else "异常"),
             "",
             "上次成功：%s" % _time(last_success),
             "错误：%s" % html.escape((error or "未知")[:300]),
@@ -967,9 +968,14 @@ def format_route_changes(changes: List[Any], operator_target_count: int) -> str:
         "",
         "节点：%s %s" % (html.escape(str(node.get("location"))), html.escape(str(node.get("level")))),
         "Test IPv4：%s%s" % (html.escape(str(node.get("test_ipv4"))), html.escape(_subnet_note(node))),
-        "方向：回程（Misaka → 中国大陆）",
+        "方向：%s" % html.escape(_direction(node)),
         "运营商：%s" % html.escape(_operator_name(operator)),
-        "目标：%s" % html.escape(target_labels),
+    ]
+    if node.get("direction") == "inbound":
+        lines.append("大陆测试点：%s" % html.escape(str(current.get("source_label") or "未知")))
+    else:
+        lines.append("目标：%s" % html.escape(target_labels))
+    lines += [
         "",
         "原路径：%s" % html.escape(_route_path(previous)),
         "当前路径：%s" % html.escape(_route_path(current)),
@@ -986,7 +992,10 @@ def format_route_changes(changes: List[Any], operator_target_count: int) -> str:
     new_rtt = current.get("destination_rtt_ms")
     if old_rtt is not None or new_rtt is not None:
         lines.append("目标延迟：%s → %s" % (_rtt(old_rtt), _rtt(new_rtt)))
-    lines.extend(["", "⚠️ 检测到经两次连续测量确认的回程线路特征变化"])
+    lines.extend(
+        ["", "⚠️ 检测到经两次连续测量确认的%s线路特征变化"
+         % ("去程" if node.get("direction") == "inbound" else "回程")]
+    )
     return "\n".join(lines)
 
 
@@ -998,11 +1007,11 @@ def _region_name(country: str) -> str:
 
 
 def format_route_outage(
-    last_success: Optional[str], error: Optional[str], failures: int
+    last_success: Optional[str], error: Optional[str], failures: int, reminder: bool = False
 ) -> str:
     return "\n".join(
         [
-            "<b>⚠️ Misaka 线路监控异常</b>",
+            "<b>⚠️ Misaka 线路监控%s</b>" % ("仍然异常（提醒）" if reminder else "异常"),
             "",
             "连续失败：%d 轮" % failures,
             "上次成功：%s" % _time(last_success),
@@ -1024,11 +1033,16 @@ def format_route_recovery(alerted_at: Optional[str]) -> str:
     )
 
 
-def format_route_region_skipped(country: str, reason: str) -> str:
+def format_route_region_skipped(country: str, reason: str, since: Optional[str] = None) -> str:
+    """``since`` set = a reminder that the region is still skipped."""
+    title = "仍在暂停检测（提醒）" if since else "暂停检测"
     return "\n".join(
         [
-            "<b>⚠️ Misaka 线路监控：%s暂停检测</b>" % html.escape(_region_name(country)),
+            "<b>⚠️ Misaka 线路监控：%s%s</b>" % (html.escape(_region_name(country)), title),
             "",
+        ]
+        + (["暂停开始：%s" % _time(since)] if since else [])
+        + [
             "原因：%s" % html.escape(reason[:300]),
             "",
             "ping.sx 测试点和 Misaka 官网测速 IP 连同一网段都不是、或者测试点本身测不了时，这个地区不测；"
@@ -1070,6 +1084,38 @@ def format_route_region_matched(
     )
 
 
+def format_route_region_fallback(country: str, entry: Dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "<b>⚠️ Misaka 线路监控：%s改从大陆反向测</b>" % html.escape(_region_name(country)),
+            "",
+            "原因：%s" % html.escape(str(entry.get("reason") or "")[:300]),
+            "现在测的：Misaka 官网测速 IP %s" % html.escape(str(entry.get("test_ipv4"))),
+            "方向：去程（中国大陆 → Misaka），用 Globalping 的大陆电信/联通/移动测试点",
+            "",
+            "去程和原来的回程分开建基线，精品线路（CN2/9929/10099/CMIN2 等）有变化照样通知；"
+            "ping.sx 测试点恢复后自动改回回程并通知。",
+        ]
+    )
+
+
+def format_route_region_fallback_over(country: str, since: Optional[str]) -> str:
+    return "\n".join(
+        [
+            "<b>✅ Misaka 线路监控：%s的 ping.sx 测试点恢复了</b>" % html.escape(_region_name(country)),
+            "",
+            "反向测开始：%s" % _time(since),
+            "已改回回程（Misaka → 中国大陆）检测。",
+        ]
+    )
+
+
+def _direction(node: Dict[str, Any]) -> str:
+    if node.get("direction") == "inbound":
+        return "去程（中国大陆 → Misaka，Globalping 大陆测试点）"
+    return "回程（Misaka → 中国大陆）"
+
+
 def _subnet_note(node: Dict[str, Any]) -> str:
     if not node.get("official_ipv4"):
         return ""
@@ -1098,7 +1144,10 @@ def format_route_status(
             "",
             "状态：%s"
             % ("正常" if healthy else "异常或尚未完成首次检查"),
-            "方向：回程（Misaka → 中国大陆）",
+            "方向：回程（Misaka → 中国大陆）%s"
+            % ("；%s改为去程（大陆 → Misaka）"
+               % "、".join(_region_name(c) for c in sorted(route_state.get("fallback_regions") or {}))
+               if route_state.get("fallback_regions") else ""),
             "基线：%s" % ("已建立" if initialized else "尚未建立"),
             "最后检测：%s" % _time(route_state.get("last_success_at")),
             "最近变化：%s" % _time(route_state.get("last_change_at")),
@@ -1135,6 +1184,8 @@ def format_route_status(
                 "Test IPv4：%s%s"
                 % (html.escape(str(node.get("test_ipv4"))), html.escape(_subnet_note(node))),
             ]
+            if node.get("direction") == "inbound":
+                lines.append("方向：%s" % html.escape(_direction(node)))
             if node.get("test_ipv6"):
                 lines.append("Test IPv6（仅记录）：%s" % html.escape(str(node["test_ipv6"])))
             matching = [
@@ -1159,6 +1210,13 @@ def format_route_status(
                             html.escape(str(target.get("label") or target.get("ip") or "未知目标")),
                         ),
                         "ASN 路径：%s" % html.escape(_route_path(snapshot)),
+                    ]
+                    + (
+                        ["大陆测试点：%s" % html.escape(str(snapshot.get("source_label") or "未知"))]
+                        if node.get("direction") == "inbound"
+                        else []
+                    )
+                    + [
                         "线路特征：%s"
                         % html.escape(" / ".join(snapshot.get("features", [])) or "未识别到已知特征"),
                         "目标 RTT：%s" % _rtt(snapshot.get("destination_rtt_ms")),

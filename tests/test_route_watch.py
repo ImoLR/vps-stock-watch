@@ -706,5 +706,197 @@ class RouteTelegramTests(unittest.TestCase):
         self.assertTrue(all(len(message) <= 500 for message in messages))
 
 
+class FakeResponse:
+    def __init__(self, status, value):
+        self.status_code = status
+        self._value = value
+        self.text = json.dumps(value)
+
+    def json(self):
+        return self._value
+
+
+class FakeGlobalping:
+    """Globalping API stand-in: one MTR result per POST, by source ASN."""
+
+    def __init__(self, hops_by_asn, missing=()):
+        self.hops_by_asn = hops_by_asn
+        self.missing = set(missing)
+        self.posts = []
+        self.results = {}
+
+    def post(self, url, json=None, timeout=None):
+        self.posts.append(json)
+        locations = json["locations"]
+        if isinstance(locations, str):
+            asn = self.results.get(locations, {}).get("asn")
+            if locations in self.missing or asn is None:
+                return FakeResponse(422, {"error": "no probes"})
+        else:
+            asn = locations[0]["asn"]
+            if asn not in self.hops_by_asn:
+                return FakeResponse(422, {"error": "no probes"})
+        measurement = "m%d" % len(self.posts)
+        self.results[measurement] = {"asn": asn, "target": json["target"]}
+        return FakeResponse(202, {"id": measurement})
+
+    def get(self, url, timeout=None):
+        measurement = url.rsplit("/", 1)[1]
+        item = self.results[measurement]
+        hops = [
+            {"resolvedAddress": ip, "resolvedHostname": None, "asn": asns, "timings": [{"rtt": 30.0}]}
+            for ip, asns in self.hops_by_asn[item["asn"]]
+        ]
+        return FakeResponse(200, {
+            "status": "finished",
+            "results": [{
+                "probe": {"asn": item["asn"], "city": "Dongguan", "network": "Chinanet"},
+                "result": {"status": "finished", "hops": hops},
+            }],
+        })
+
+
+class RouteGlobalpingTests(unittest.TestCase):
+    TW_IP = "45.150.242.97"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.store = RouteStateStore(str(Path(self.directory.name) / "route.json"))
+        self.messages = []
+        self.config = {
+            "targets": [target("telecom_guangdong")],
+            "confirmation_count": 2,
+            "minimum_asn_enrichment_ratio": 0.6,
+            "alert_repeat_hours": 12,
+            "globalping": {
+                "regions": ["TW"],
+                "sources": {"telecom_guangdong": [{"country": "CN", "asn": 4134, "city": "Dongguan"}]},
+            },
+        }
+        self.resolver = FakeASNResolver({
+            "116.231.104.1": {"asn": "AS4812", "asn_number": "4812", "asn_org": "", "prefix": "116.231.0.0/16"},
+            "63.218.211.65": {"asn": "AS3491", "asn_number": "3491", "asn_org": "", "prefix": ""},
+            self.TW_IP: {"asn": "AS23961", "asn_number": "23961", "asn_org": "", "prefix": ""},
+        })
+        self.watcher = MisakaRouteWatcher(
+            self.config, self.store, notify=self.messages.append, asn_resolver=self.resolver
+        )
+        # The real resolver raises for an unannounced hop; the fake returns None.
+        self.gp = FakeGlobalping({4134: [
+            ("192.168.1.1", []),
+            ("116.231.104.1", [4812]),
+            ("59.43.80.146", []),
+            ("59.43.248.238", []),
+            ("63.218.211.65", [3491]),
+            ("45.11.107.234", [969]),
+            (self.TW_IP, [23961]),
+        ]})
+        self.watcher.session = self.gp
+        hk = node()
+        tw = dict(node("TW", "232"), test_ipv4="45.150.242.130")
+
+        def discover():
+            self.watcher.region_map = {"TW": {"name": "Taipei", "speedtests": [
+                {"label": "Premium Plus (IPv4)", "url": "https://45.150.242.130/"},
+                {"label": "Premium Plus (IPv4)", "url": "https://%s/" % self.TW_IP},
+            ]}}
+            self.watcher.directory = {"probes": [
+                {"id": 232, "country": "TW", "location": "Taipei", "test_ipv4": "tw-a.example"},
+            ]}
+            return [hk, tw]
+
+        def measure(item, _target):
+            if item["id"] == "232" and self.tw_broken:
+                raise RouteWatchError("Misaka LG probe 232 failed the MTR task")
+            return {"raw_hops": [], "report_id": "r", "source_probe_id": item["id"]}
+
+        self.tw_broken = True
+        self.watcher.discover_nodes = discover
+        self.watcher.measure = measure
+        real_enrich = self.watcher.enrich_and_normalize
+        hk_snapshot = snapshot(["AS917", "AS4134"])
+
+        def enrich(raw, item, tgt, cache, org_cache):
+            if item.get("source") == "globalping":
+                return real_enrich(raw, item, tgt, cache, org_cache)
+            return dict(hk_snapshot, source_probe_id=item["id"])
+
+        self.watcher.enrich_and_normalize = enrich
+        patches = [
+            patch("watcher.route_watch.time.sleep", lambda _s: None),
+            patch("watcher.route_watch.socket.gethostbyname", lambda _h: "45.150.242.130"),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_tw_falls_back_to_globalping_and_back(self):
+        self.store.data["skipped_regions"] = {"TW": {"reason": "old", "since": "2026-12-07T09:31:00Z"}}
+        self.assertTrue(self.watcher.run_cycle())
+        route = self.store.data["routes"]["gp-TW:telecom_guangdong"]["current"]
+        self.assertEqual(route["normalized_asn_path"], ["AS4812", "AS4809", "AS3491", "AS969", "AS23961"])
+        self.assertEqual(self.gp.posts[0]["target"], self.TW_IP)  # not the broken probe's .130
+        self.assertIn("TW", self.store.data["fallback_regions"])
+        self.assertNotIn("TW", self.store.data["skipped_regions"])
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("台湾改从大陆反向测", self.messages[0])
+        self.assertIn(self.TW_IP, self.messages[0])
+
+        # Next cycle reuses the probe (measurement ID), no new TG.
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(self.gp.posts[-1]["locations"], "m1")
+        self.assertEqual(len(self.messages), 1)
+
+        self.tw_broken = False
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("ping.sx 测试点恢复了", self.messages[1])
+        self.assertEqual(self.store.data["fallback_regions"], {})
+
+    def test_globalping_failure_keeps_region_skipped_and_reminds(self):
+        self.gp.hops_by_asn = {}
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertIn("Globalping", self.store.data["skipped_regions"]["TW"]["reason"])
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("台湾暂停检测", self.messages[0])
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.store.data["skipped_regions"]["TW"]["since"] = "2026-01-01T00:00:00Z"
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("仍在暂停检测（提醒）", self.messages[1])
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+
+    def test_other_source_probe_is_a_new_baseline_not_a_change(self):
+        self.assertTrue(self.watcher.run_cycle())
+        key = "gp-TW:telecom_guangdong"
+        self.gp.missing.add("m1")  # the old probe went offline
+        self.gp.hops_by_asn[4134] = [h for h in self.gp.hops_by_asn[4134] if not h[0].startswith("59.43")]
+        self.store.data["routes"][key]["current"]["source_probe_id"] = "globalping:4134:Other:x"
+        self.store.data["routes"][key]["baseline"]["source_probe_id"] = "globalping:4134:Other:x"
+        for _ in range(3):
+            self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)  # only the fallback notice
+        self.assertNotIn("AS4809", self.store.data["routes"][key]["baseline"]["normalized_asn_path"])
+
+    def test_outage_reminder_every_12_hours(self):
+        self.watcher.discover_nodes = lambda: (_ for _ in ()).throw(RouteWatchError("ping.sx down"))
+        for _ in range(3):
+            self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.store.data["outage_alerted_at"] = "2026-01-01T00:00:00Z"
+        self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("仍然异常（提醒）", self.messages[1])
+        self.assertFalse(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

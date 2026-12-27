@@ -54,6 +54,40 @@ def ready_text(site: str, why: str, checks: List[Any], state: str) -> str:
     return "\n".join(lines)
 
 
+class ProblemAlert:
+    """One lasting problem on TG (user, 2026-12-26/27): told at once, again
+    every ``repeat_hours`` while it lasts, and a ✅ once it is over. A check
+    that itself errors counts (DMIT 12-27: a failed login check was silent)."""
+
+    def __init__(self, notify: Callable[[str], None], repeat_hours: float = 12.0,
+                 clock: Callable[[], float] = time.monotonic):
+        self.notify = notify
+        self.repeat = float(repeat_hours) * 3600
+        self.clock = clock
+        self.since: Optional[float] = None
+        self.told = float("-inf")
+
+    def bad(self, text: str, quiet: bool = False) -> None:
+        """``quiet``: already told another way (e.g. the start report)."""
+        now = self.clock()
+        if self.since is None:
+            self.since = now
+            self.told = now
+            if not quiet:
+                self.notify(text)
+        elif now - self.told >= self.repeat:
+            self.told = now
+            self.notify("%s\n（已持续 %.0f 小时，每 %.0f 小时提醒一次）"
+                        % (text, (now - self.since) / 3600, self.repeat / 3600))
+
+    def ok(self, text: str) -> None:
+        if self.since is None:
+            return
+        self.since = None
+        self.told = float("-inf")
+        self.notify(text)
+
+
 class Heartbeat:
     """Writes one buyer's status file; cheap enough to call on every poll."""
 

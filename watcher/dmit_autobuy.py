@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
-from .autobuy_status import BOUGHT_REASON, Control, Heartbeat, Switch, ready_text
+from .autobuy_status import BOUGHT_REASON, Control, Heartbeat, ProblemAlert, Switch, ready_text
 from .config import load_config, telegram_credentials
 from .fac_autobuy import ChromeSession, _read_env, chrome_executable, parse_money
 from .fac_trigger import take_triggers
@@ -450,6 +450,7 @@ class DmitAutoBuyer:
             "debug_dir": cfg["debug_dir"],
         })
         self.probes = ProbeGroup(cfg, self.notify)
+        self.login_problem = ProblemAlert(self.notify)
         self.armed_until = float("-inf")
         self.next_armed_check = float("-inf")
         self.last_attempt = float("-inf")
@@ -1177,9 +1178,18 @@ class DmitAutoBuyer:
                     try:
                         self.chrome.start()
                         self.login_ok = self.check_login()
-                    except Exception:
+                    except Exception as exc:
                         LOG.exception("login check failed")
                         self.login_ok = None
+                        # Told at once (user, 12-27: 07:30 failure was silent),
+                        # again every 12 h; retried in 15 min, not 6 h.
+                        self.last_login_check = now - float(self.cfg["login_check_hours"]) * 3600 + 900
+                        self.login_problem.bad(
+                            "⚠️ <b>DMIT 抢购：登录检查出错</b>\n%s\n下单线路（%s）可能不通，有货时可能下不了单；15 分钟后再查。"
+                            % (html.escape(str(exc)[:200]), html.escape(str(self.cfg.get("proxy") or "直连"))),
+                            quiet=not startup_told)
+                    else:
+                        self.login_problem.ok("✅ <b>DMIT 抢购：登录检查恢复正常</b>")
                     finally:
                         self.chrome.stop()
                     if not startup_told:

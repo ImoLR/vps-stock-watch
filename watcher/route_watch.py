@@ -24,6 +24,11 @@ PING_SX_API = "https://public-us-pingsx.api.clonoth.com/v2"
 PING_SX_WS = "wss://public-us-pingsx.api.clonoth.com/v2/probe/ws"
 MISAKA_CATALOG_API = "https://api.misaka.io/mc2"
 PING_SX_ORIGIN = "https://misaka.ping.sx"
+GLOBALPING_API = "https://api.globalping.io/v1"
+# China Telecom's CN2 backbone hops (59.43.0.0/16) are not announced, so
+# Cymru has no origin for them; on a Globalping (CN -> Misaka) path they
+# are CN2 (AS4809).
+CN2_BACKBONE = ipaddress.ip_network("59.43.0.0/16")
 # Carrier premium networks, half or full premium alike. A confirmed route
 # change is only sent to Telegram when the old or the new path uses one of
 # these; other changes just move the baseline. CN2 GIA and CN2 GT share
@@ -72,8 +77,10 @@ def empty_route_state() -> Dict[str, Any]:
         "last_error": None,
         "consecutive_failures": 0,
         "outage_alerted_at": None,
+        "outage_reminded_at": None,
         "skipped_regions": {},
         "subnet_regions": {},
+        "fallback_regions": {},
         "nodes": {},
         "targets": {},
         "routes": {},
@@ -234,6 +241,11 @@ class MisakaRouteWatcher:
         # Focus regions measured from a probe whose IP is only in the same
         # subnet as Misaka's speedtest IP: country -> {probe_ipv4, official}.
         self.subnet_regions: Dict[str, Dict[str, Any]] = {}
+        # Focus regions measured through Globalping (CN -> Misaka) because
+        # their ping.sx probe could not: country -> {reason, test_ipv4}.
+        self.fallback_regions: Dict[str, Dict[str, Any]] = {}
+        self.region_map: Dict[str, Any] = {}
+        self.directory: Dict[str, Any] = {}
         self._cycle_lock = threading.Lock()
 
     def run_cycle(self) -> bool:
@@ -251,6 +263,7 @@ class MisakaRouteWatcher:
         raw_attempts: Dict[str, Any] = {}
         self.skipped_regions = {}
         self.subnet_regions = {}
+        self.fallback_regions = {}
         try:
             nodes = self.discover_nodes()
             targets = self._targets()
@@ -296,6 +309,25 @@ class MisakaRouteWatcher:
                     continue
                 snapshots.update(node_snapshots)
                 measured.append(node)
+            for country in self._globalping_regions():
+                if country not in self.skipped_regions:
+                    continue
+                try:
+                    node, node_snapshots = self.measure_globalping(
+                        country, targets, cache, org_cache, raw_attempts
+                    )
+                except RouteWatchError as exc:
+                    LOG.warning("Misaka Route Watch Globalping %s failed: %s", country, exc)
+                    self.skipped_regions[country] = "%s; Globalping 反向也测不了：%s" % (
+                        self.skipped_regions[country], exc,
+                    )
+                    continue
+                snapshots.update(node_snapshots)
+                measured.append(node)
+                self.fallback_regions[country] = {
+                    "reason": self.skipped_regions.pop(country),
+                    "test_ipv4": node["test_ipv4"],
+                }
             if not measured:
                 raise RouteWatchError(
                     "no Misaka region could be measured: %s"
@@ -304,6 +336,7 @@ class MisakaRouteWatcher:
             nodes = measured
             previous_skipped = dict(self.store.data.get("skipped_regions") or {})
             previous_subnet = dict(self.store.data.get("subnet_regions") or {})
+            previous_fallback = dict(self.store.data.get("fallback_regions") or {})
             outage_alerted_at = self.store.data.get("outage_alerted_at")
             changes = self._record_success(
                 nodes, targets, snapshots, cache, org_cache, time.monotonic() - started
@@ -311,6 +344,8 @@ class MisakaRouteWatcher:
             from .telegram import (
                 format_route_recovery,
                 format_route_region_back,
+                format_route_region_fallback,
+                format_route_region_fallback_over,
                 format_route_region_matched,
                 format_route_region_skipped,
                 format_route_region_subnet,
@@ -321,16 +356,32 @@ class MisakaRouteWatcher:
                 messages.append(format_route_recovery(outage_alerted_at))
             skipped = self.store.data.get("skipped_regions") or {}
             subnet = self.store.data.get("subnet_regions") or {}
+            fallback = self.store.data.get("fallback_regions") or {}
+            repeat = float(self.config.get("alert_repeat_hours", 12)) * 3600
             for country, entry in skipped.items():
                 if country not in previous_skipped:
                     messages.append(format_route_region_skipped(country, entry["reason"]))
+                elif _age(entry.get("reminded_at") or entry.get("since")) >= repeat:
+                    # Still skipped: told again every alert_repeat_hours (user, 12-27).
+                    messages.append(
+                        format_route_region_skipped(country, entry["reason"], entry.get("since"))
+                    )
+                    entry["reminded_at"] = utc_now()
+                    self.store.save()
             for country, entry in subnet.items():
                 if country not in previous_subnet:
                     messages.append(format_route_region_subnet(country, entry))
+            for country, entry in fallback.items():
+                if country not in previous_fallback:
+                    messages.append(format_route_region_fallback(country, entry))
             for country, entry in previous_skipped.items():
-                # Back on the subnet fallback: the message above says so.
-                if country not in skipped and country not in subnet:
+                # Back on the subnet or Globalping fallback: the message above says so.
+                if country not in skipped and country not in subnet and country not in fallback:
                     messages.append(format_route_region_back(country, entry.get("since")))
+            for country, entry in previous_fallback.items():
+                # Skipped again: the skip message says so.
+                if country not in fallback and country not in skipped:
+                    messages.append(format_route_region_fallback_over(country, entry.get("since")))
             for country, entry in previous_subnet.items():
                 if country in subnet or country in skipped:
                     continue
@@ -361,11 +412,11 @@ class MisakaRouteWatcher:
             # Like a stock provider's outage alert: one TG per outage, after
             # a few failed cycles in a row so one DNS timeout stays quiet.
             data = self.store.data
+            from .telegram import format_route_outage
+
             if not data.get("outage_alerted_at") and int(
                 data.get("consecutive_failures", 0)
             ) >= int(self.config.get("failure_alert_after", 3)):
-                from .telegram import format_route_outage
-
                 data["outage_alerted_at"] = utc_now()
                 self.store.save()
                 self._send(
@@ -373,6 +424,20 @@ class MisakaRouteWatcher:
                         data.get("last_success_at"),
                         data.get("last_error"),
                         int(data["consecutive_failures"]),
+                    )
+                )
+            elif data.get("outage_alerted_at") and _age(
+                data.get("outage_reminded_at") or data.get("outage_alerted_at")
+            ) >= float(self.config.get("alert_repeat_hours", 12)) * 3600:
+                # 12-23..27 one TG, then 4 silent days: remind while it lasts.
+                data["outage_reminded_at"] = utc_now()
+                self.store.save()
+                self._send(
+                    format_route_outage(
+                        data.get("last_success_at"),
+                        data.get("last_error"),
+                        int(data["consecutive_failures"]),
+                        reminder=True,
                     )
                 )
             return False
@@ -399,6 +464,7 @@ class MisakaRouteWatcher:
             or not isinstance(directory.get("probes"), list)
         ):
             raise RouteWatchError("Misaka probe directory schema changed")
+        self.directory = directory
         api_base = str(
             self.config.get("catalog_api_base", MISAKA_CATALOG_API)
         ).rstrip("/")
@@ -410,6 +476,7 @@ class MisakaRouteWatcher:
             for item in regions
             if isinstance(item, dict)
         }
+        self.region_map = region_map
         focus = [str(value).upper() for value in self.config.get("focus_regions", [])]
         if not focus:
             focus = ["HK", "TW", "JP"]
@@ -727,14 +794,19 @@ class MisakaRouteWatcher:
         enriched = []
         public = 0
         enriched_count = 0
+        globalping = node.get("source") == "globalping"
         for raw_hop in raw["raw_hops"]:
             hop = dict(raw_hop)
+            gp_asns = hop.pop("gp_asn", None) or []
             samples = [value for value in hop.get("samples", []) if isinstance(value, (int, float))]
             hop["rtt_avg_ms"] = round(sum(samples) / len(samples), 2) if samples else None
             address = hop.get("ip")
             if address and _public_ipv4(address):
                 public += 1
-                value = self.asn_resolver.enrich(address, cache, org_cache)
+                if globalping:
+                    value = self._globalping_asn(address, gp_asns, cache, org_cache)
+                else:
+                    value = self.asn_resolver.enrich(address, cache, org_cache)
                 if value:
                     hop.update(value)
                     enriched_count += 1
@@ -769,6 +841,7 @@ class MisakaRouteWatcher:
             "measured_at": utc_now(),
             "report_id": raw.get("report_id"),
             "source_probe_id": raw.get("source_probe_id"),
+            "source_label": raw.get("source_label"),
             "destination_reached": True,
             "raw_hops": enriched,
             "normalized_asn_path": path,
@@ -809,6 +882,15 @@ class MisakaRouteWatcher:
                 }
             )
             if first_run or not isinstance(baseline, dict):
+                entry["baseline"] = snapshot
+                entry["candidate"] = None
+            elif str(baseline.get("source_probe_id")) != str(snapshot.get("source_probe_id")):
+                # Another Globalping source probe (the old one went offline):
+                # another start point, so a new baseline, not a route change.
+                LOG.info(
+                    "Misaka Route Watch new baseline route=%s source %s -> %s",
+                    key, baseline.get("source_probe_id"), snapshot.get("source_probe_id"),
+                )
                 entry["baseline"] = snapshot
                 entry["candidate"] = None
             elif snapshot["fingerprint"] == baseline.get("fingerprint"):
@@ -855,8 +937,16 @@ class MisakaRouteWatcher:
             country: {
                 "reason": reason,
                 "since": (old_skipped.get(country) or {}).get("since") or now,
+                "reminded_at": (old_skipped.get(country) or {}).get("reminded_at"),
             }
             for country, reason in self.skipped_regions.items()
+        }
+        old_fallback = previous.get("fallback_regions") or {}
+        fallback = {
+            country: dict(
+                note, since=(old_fallback.get(country) or {}).get("since") or now
+            )
+            for country, note in self.fallback_regions.items()
         }
         # A skipped region's node stays listed (marked) so the status shows it.
         old_nodes = previous.get("nodes") or {}
@@ -882,8 +972,10 @@ class MisakaRouteWatcher:
                 "last_error": None,
                 "consecutive_failures": 0,
                 "outage_alerted_at": None,
+                "outage_reminded_at": None,
                 "skipped_regions": skipped,
                 "subnet_regions": subnet,
+                "fallback_regions": fallback,
                 "nodes": node_map,
                 "targets": target_map,
                 "routes": routes,
@@ -933,6 +1025,227 @@ class MisakaRouteWatcher:
             total = sum(1 for target in targets if target["operator"] == operator)
             messages.append(format_route_changes(group, total))
         return messages
+
+    def _globalping_regions(self) -> List[str]:
+        config = self.config.get("globalping") or {}
+        return [str(value).upper() for value in config.get("regions") or []]
+
+    def measure_globalping(
+        self,
+        country: str,
+        targets: List[Dict[str, Any]],
+        cache: Dict[str, Any],
+        org_cache: Dict[str, Any],
+        raw_attempts: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+        """Measure a region the other way round (user, 2026-12-27).
+
+        ping.sx's TW probes stopped running MTR, so a Globalping probe of
+        each target's carrier in mainland China traces to Misaka's official
+        speedtest IPv4 of the region (去程, CN -> Misaka). The IP is read from
+        the Misaka site every cycle like the ping.sx probe IP.
+        """
+        region = self.region_map.get(country)
+        if not isinstance(region, dict):
+            raise RouteWatchError("Misaka region API is missing %s" % country)
+        levels = [
+            str(item.get("label"))[: -len(" (IPv4)")]
+            for item in region.get("speedtests") or []
+            if isinstance(item, dict) and str(item.get("label") or "").endswith(" (IPv4)")
+        ]
+        if not levels:
+            raise RouteWatchError("Misaka lists no IPv4 speedtest for %s" % country)
+        level = max(levels, key=lambda value: self._level_rank({"description": value}))
+        officials = [ip for ip in self._speedtest_ipv4s(region, level) if ip]
+        node_id = "gp-%s" % country
+        old_node = (self.store.data.get("nodes") or {}).get(node_id) or {}
+        probes = [
+            item
+            for item in self.directory.get("probes") or []
+            if isinstance(item, dict) and str(item.get("country", "")).upper() == country
+        ]
+        probe_ips = set()
+        for item in probes:
+            try:
+                probe_ips.add(socket.gethostbyname(str(item.get("test_ipv4") or "")))
+            except (OSError, UnicodeError):
+                pass
+        if old_node.get("test_ipv4") in officials:
+            # Same official IP as last time keeps the baselines comparable.
+            address = str(old_node["test_ipv4"])
+        else:
+            # Prefer a speedtest host that is not one of the broken ping.sx probes.
+            address = ([ip for ip in officials if ip not in probe_ips] or officials)[0]
+        node = {
+            "id": node_id,
+            "probe_id": None,
+            "source": "globalping",
+            "direction": "inbound",
+            "country_code": country,
+            "location": str(
+                (probes[0].get("location") if probes else None) or region.get("name") or country
+            ),
+            "level": level,
+            "test_ipv4": address,
+            "official_ipv4_all": officials,
+            "node_type": "globalping",
+            "classification_evidence": "Misaka official speedtest IPv4, traced from Globalping mainland probes",
+            "region_id": str(region.get("id") or ""),
+        }
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        spacing = float((self.config.get("globalping") or {}).get("request_spacing_seconds", 5))
+        for index, target in enumerate(targets):
+            if index:
+                time.sleep(spacing)
+            key = self.route_key(node, target)
+            raw = self.measure_globalping_route(node, target)
+            raw_attempts[key] = raw
+            inbound = {
+                "id": target["id"],
+                "operator": target["operator"],
+                "label": target.get("label"),
+                "ip": address,
+            }
+            snapshots[key] = self.enrich_and_normalize(raw, node, inbound, cache, org_cache)
+        return node, snapshots
+
+    def measure_globalping_route(
+        self, node: Dict[str, Any], target: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        config = self.config.get("globalping") or {}
+        api = str(config.get("api", GLOBALPING_API)).rstrip("/")
+        sources = (config.get("sources") or {}).get(target["id"]) or []
+        if not sources:
+            raise RouteWatchError("no Globalping source for target %s" % target["id"])
+        previous = (
+            ((self.store.data.get("routes") or {}).get(self.route_key(node, target)) or {}).get(
+                "current"
+            )
+            or {}
+        )
+        # The same probe as last time when it is still online (Globalping
+        # reuses the probes of a measurement ID), else the configured filters.
+        choices: List[Any] = []
+        if previous.get("report_id"):
+            choices.append(str(previous["report_id"]))
+        choices.extend([dict(spec, limit=1)] for spec in sources)
+        allowed = {int(spec["asn"]) for spec in sources if spec.get("asn")}
+        last_error = "no probe"
+        for locations in choices:
+            self.request_count += 1
+            body = {
+                "type": "mtr",
+                "target": node["test_ipv4"],
+                "locations": locations,
+                "measurementOptions": {"protocol": "ICMP", "packets": 3},
+            }
+            try:
+                response = self.session.post(
+                    api + "/measurements",
+                    json=body,
+                    timeout=float(self.config.get("directory_timeout_seconds", 20)),
+                )
+            except requests.RequestException as exc:
+                raise RouteWatchError("Globalping request failed (%s)" % type(exc).__name__) from None
+            if response.status_code in (400, 404, 422):
+                # No such probe online (or an expired measurement ID): next choice.
+                last_error = "HTTP %d %s" % (response.status_code, response.text[:120])
+                continue
+            if response.status_code >= 400:
+                raise RouteWatchError(
+                    "Globalping HTTP %d: %s" % (response.status_code, response.text[:160])
+                )
+            measurement_id = str(response.json().get("id") or "")
+            if not measurement_id:
+                raise RouteWatchError("Globalping returned no measurement ID")
+            result = self._globalping_result(api, measurement_id)
+            probe = result.get("probe") or {}
+            if allowed and int(probe.get("asn") or 0) not in allowed:
+                last_error = "probe AS%s is not the target's carrier" % probe.get("asn")
+                continue
+            body_result = result.get("result") or {}
+            if body_result.get("status") != "finished":
+                raise RouteWatchError(
+                    "Globalping MTR %s from AS%s %s"
+                    % (body_result.get("status"), probe.get("asn"), probe.get("city"))
+                )
+            raw_hops = []
+            for position, hop in enumerate(body_result.get("hops") or [], 1):
+                raw_hops.append(
+                    {
+                        "hop": position,
+                        "ip": hop.get("resolvedAddress"),
+                        "ptr": hop.get("resolvedHostname"),
+                        "location": None,
+                        "samples": [
+                            item.get("rtt")
+                            for item in hop.get("timings") or []
+                            if isinstance(item, dict)
+                        ],
+                        "gp_asn": [int(value) for value in hop.get("asn") or [] if str(value).isdigit()],
+                    }
+                )
+            if not any(hop.get("ip") == node["test_ipv4"] for hop in raw_hops):
+                raise RouteWatchError(
+                    "Globalping MTR from AS%s %s did not reach %s"
+                    % (probe.get("asn"), probe.get("city"), node["test_ipv4"])
+                )
+            label = "AS%s %s %s" % (probe.get("asn"), probe.get("network") or "", probe.get("city") or "")
+            return {
+                "report_id": measurement_id,
+                "created_at": utc_now(),
+                "source_probe_id": "globalping:%s:%s:%s"
+                % (probe.get("asn"), probe.get("city"), probe.get("network")),
+                "source_label": " ".join(label.split()),
+                "destination": node["test_ipv4"],
+                "raw_hops": raw_hops,
+                "destination_reached": True,
+            }
+        raise RouteWatchError(
+            "no Globalping %s probe for %s (%s)" % (target["operator"], target["id"], last_error)
+        )
+
+    def _globalping_result(self, api: str, measurement_id: str) -> Dict[str, Any]:
+        config = self.config.get("globalping") or {}
+        poll = max(3.0, float(config.get("poll_seconds", 4)))
+        deadline = time.monotonic() + float(self.config.get("measurement_timeout_seconds", 120))
+        while time.monotonic() < deadline:
+            time.sleep(poll)
+            try:
+                response = self.session.get(
+                    "%s/measurements/%s" % (api, measurement_id),
+                    timeout=float(self.config.get("directory_timeout_seconds", 20)),
+                )
+            except requests.RequestException as exc:
+                raise RouteWatchError("Globalping request failed (%s)" % type(exc).__name__) from None
+            if response.status_code >= 400:
+                raise RouteWatchError("Globalping HTTP %d for the result" % response.status_code)
+            value = response.json()
+            if value.get("status") == "in-progress":
+                continue
+            results = value.get("results") or []
+            if len(results) != 1:
+                raise RouteWatchError("Globalping returned %d results" % len(results))
+            return results[0]
+        raise RouteWatchError("Globalping MTR did not finish in time")
+
+    def _globalping_asn(
+        self,
+        address: str,
+        gp_asns: List[int],
+        cache: Dict[str, Any],
+        org_cache: Dict[str, Any],
+    ) -> Optional[Dict[str, str]]:
+        if ipaddress.ip_address(address) in CN2_BACKBONE:
+            return {"asn": "AS4809", "asn_number": "4809", "asn_org": "CN2 (59.43/16)", "prefix": str(CN2_BACKBONE)}
+        try:
+            value = self.asn_resolver.enrich(address, cache, org_cache)
+        except RouteWatchError:
+            value = None
+        if value or not gp_asns:
+            return value
+        # Cymru has no origin (unannounced hop): Globalping's own ASN.
+        return {"asn": "AS%d" % gp_asns[0], "asn_number": str(gp_asns[0]), "asn_org": "", "prefix": ""}
 
     @staticmethod
     def route_key(node: Dict[str, Any], target: Dict[str, Any]) -> str:
@@ -1044,3 +1357,14 @@ def _public_ipv4(value: str) -> bool:
     except ValueError:
         return False
     return address.version == 4 and address.is_global
+
+
+def _age(stamp: Optional[str]) -> float:
+    """Seconds since an ISO UTC stamp; 0 when unknown."""
+    if not stamp:
+        return 0.0
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    return (datetime.now(timezone.utc) - then).total_seconds()

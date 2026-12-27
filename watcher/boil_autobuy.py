@@ -83,7 +83,7 @@ import requests
 from bs4 import BeautifulSoup
 from urllib3.exceptions import NewConnectionError
 
-from .autobuy_status import Control, Heartbeat, Switch, ready_text
+from .autobuy_status import Control, Heartbeat, ProblemAlert, Switch, ready_text
 from .config import load_config, telegram_credentials
 from .fac_trigger import alert_every, alert_start, open_alert, take_triggers
 from .providers.base import is_challenge_page
@@ -1131,6 +1131,7 @@ class BoilAutoBuyer:
         credentials = telegram_credentials()
         if credentials["token"] and credentials["chat_id"] and not getattr(args, "no_notify", False):
             self.telegram = TelegramClient(credentials["token"], credentials["chat_id"])
+        self.login_problem = ProblemAlert(self.notify)
         self.armed: Dict[str, Dict[str, Any]] = {}
         self.failures: Dict[str, int] = {}
         self.notified: set = set()
@@ -3761,8 +3762,13 @@ class BoilAutoBuyer:
                         self.check_login()
                     except BlockedError as exc:
                         self.blocked(exc)
-                    except Exception:
+                    except Exception as exc:
                         LOG.exception("login check failed")
+                        # Told at once, again every 12 h (user, 12-27).
+                        self.login_problem.bad("⚠️ <b>BOIL 抢购：登录检查出错</b>\n%s"
+                                               % html.escape(str(exc)[:200]))
+                    else:
+                        self.login_problem.ok("✅ <b>BOIL 抢购：登录检查恢复正常</b>")
                 # The armed links tell the voice guard when a sale is over.
                 self.beat(state="watching", detail=self.idle_detail(), armed=sorted(self.armed))
                 # Triggers are looked for more often while a sale may be near.

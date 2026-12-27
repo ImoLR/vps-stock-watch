@@ -325,6 +325,7 @@ class WatcherApp:
                 first_run, changes = self.store.record_success(provider.name, products)
                 entry = self.store.provider(provider.name)
                 outage_alerted_at = entry.pop("outage_alerted_at", None)
+                entry.pop("outage_reminded_at", None)
                 provider.update_state_after_success(entry, products)
                 if not first_run:
                     changes.extend(additional_changes)
@@ -376,17 +377,33 @@ class WatcherApp:
                 )
                 entry = self.store.provider(provider.name)
                 alert = self._outage_due(entry)
+                reminder = not alert and self._outage_reminder_due(entry)
                 if alert:
                     entry["outage_alerted_at"] = alert
+                if reminder:
+                    entry["outage_reminded_at"] = reminder
                 self.store.save()
-            if alert:
+            if alert or reminder:
                 self._send_text(
                     format_provider_outage(
-                        provider.name, entry.get("last_success_at"), entry["last_error"]
+                        provider.name, entry.get("last_success_at"), entry["last_error"],
+                        reminder=bool(reminder),
                     ),
                     "outage provider=%s" % provider.name,
                 )
             return False
+
+    def _outage_reminder_due(self, entry: Dict[str, Any]) -> Optional[str]:
+        """An outage already told is told again every outage_repeat_hours
+        while it lasts (user, 2026-12-27: one TG is easy to miss)."""
+        told = entry.get("outage_reminded_at") or entry.get("outage_alerted_at")
+        if not told:
+            return None
+        now = datetime.now(timezone.utc)
+        since = datetime.fromisoformat(str(told).replace("Z", "+00:00"))
+        if (now - since).total_seconds() < float(self.config.get("outage_repeat_hours", 12)) * 3600:
+            return None
+        return now.isoformat().replace("+00:00", "Z")
 
     def _outage_due(self, entry: Dict[str, Any]) -> Optional[str]:
         """Return the alert timestamp when a provider has been down long enough.

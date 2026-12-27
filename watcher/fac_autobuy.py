@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
 
-from .autobuy_status import Control, Heartbeat, Switch, ready_text
+from .autobuy_status import Control, Heartbeat, ProblemAlert, Switch, ready_text
 from .config import load_config, telegram_credentials
 from .fac_trigger import DEFAULT_DIR as TRIGGER_DIR
 from .fac_trigger import take_triggers
@@ -470,6 +470,7 @@ class FacAutoBuyer:
         credentials = telegram_credentials()
         if credentials["token"] and credentials["chat_id"] and not getattr(args, "no_notify", False):
             self.telegram = TelegramClient(credentials["token"], credentials["chat_id"])
+        self.login_problem = ProblemAlert(self.notify)
         self.armed: Dict[str, Dict[str, float]] = {}
         self.failures: Dict[str, int] = {}
         self.price_notified: set = set()
@@ -1185,8 +1186,15 @@ class FacAutoBuyer:
                     try:
                         self.chrome.start()
                         login = self.check_login()
-                    except Exception:
+                    except Exception as exc:
                         LOG.exception("login check failed")
+                        # Told at once, again every 12 h, retried in 15 min (user, 12-27).
+                        self.last_login_check = time.monotonic() - login_every + 900
+                        self.login_problem.bad(
+                            "⚠️ <b>FAC 抢购：登录检查出错</b>\n%s\n有货时可能下不了单；15 分钟后再查。"
+                            % html.escape(str(exc)[:200]), quiet=bool(self.ready_why))
+                    else:
+                        self.login_problem.ok("✅ <b>FAC 抢购：登录检查恢复正常</b>")
                     finally:
                         self.chrome.stop()
                     if self.ready_why:
