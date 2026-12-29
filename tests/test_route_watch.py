@@ -722,6 +722,9 @@ class FakeGlobalping:
     def __init__(self, hops_by_asn, missing=()):
         self.hops_by_asn = hops_by_asn
         self.missing = set(missing)
+        # Reused measurement IDs whose probe went offline: Globalping still
+        # answers 202, the result says "offline".
+        self.offline = set()
         self.posts = []
         self.results = {}
 
@@ -737,12 +740,24 @@ class FakeGlobalping:
             if asn not in self.hops_by_asn:
                 return FakeResponse(422, {"error": "no probes"})
         measurement = "m%d" % len(self.posts)
-        self.results[measurement] = {"asn": asn, "target": json["target"]}
+        self.results[measurement] = {
+            "asn": asn,
+            "target": json["target"],
+            "offline": isinstance(locations, str) and locations in self.offline,
+        }
         return FakeResponse(202, {"id": measurement})
 
     def get(self, url, timeout=None):
         measurement = url.rsplit("/", 1)[1]
         item = self.results[measurement]
+        if item["offline"]:
+            return FakeResponse(200, {
+                "status": "finished",
+                "results": [{
+                    "probe": {"asn": item["asn"], "city": "Hangzhou", "network": "Chinanet"},
+                    "result": {"status": "offline", "hops": []},
+                }],
+            })
         hops = [
             {"resolvedAddress": ip, "resolvedHostname": None, "asn": asns, "timings": [{"rtt": 30.0}]}
             for ip, asns in self.hops_by_asn[item["asn"]]
@@ -882,6 +897,18 @@ class RouteGlobalpingTests(unittest.TestCase):
             self.assertTrue(self.watcher.run_cycle())
         self.assertEqual(len(self.messages), 1)  # only the fallback notice
         self.assertNotIn("AS4809", self.store.data["routes"][key]["baseline"]["normalized_asn_path"])
+
+    def test_offline_reused_probe_takes_the_configured_sources(self):
+        # 12-28..29: the reused measurement IDs were accepted but came back
+        # "offline", and TW stayed skipped instead of taking a fresh probe.
+        self.assertTrue(self.watcher.run_cycle())
+        self.gp.offline.add("m1")
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(self.gp.posts[-2]["locations"], "m1")
+        self.assertEqual(self.gp.posts[-1]["locations"][0]["asn"], 4134)
+        self.assertNotIn("TW", self.store.data["skipped_regions"])
+        self.assertIn("TW", self.store.data["fallback_regions"])
+        self.assertEqual(len(self.messages), 1)  # only the first fallback notice
 
     def test_tw_latency_under_100_is_told_after_two_runs_and_when_back(self):
         self.config["latency_alert"] = {"regions": ["TW"], "threshold_ms": 100, "confirmation_count": 2}

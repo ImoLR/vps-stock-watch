@@ -1211,10 +1211,13 @@ class MisakaRouteWatcher:
                 continue
             body_result = result.get("result") or {}
             if body_result.get("status") != "finished":
-                raise RouteWatchError(
-                    "Globalping MTR %s from AS%s %s"
-                    % (body_result.get("status"), probe.get("asn"), probe.get("city"))
+                # A reused measurement ID is accepted (202) even when its probe
+                # went offline; the result then says "offline": next choice
+                # (12-28..29 the three reused probes went offline one by one).
+                last_error = "MTR %s from AS%s %s" % (
+                    body_result.get("status"), probe.get("asn"), probe.get("city"),
                 )
+                continue
             raw_hops = []
             for position, hop in enumerate(body_result.get("hops") or [], 1):
                 raw_hops.append(
