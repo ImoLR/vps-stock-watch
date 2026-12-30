@@ -224,6 +224,12 @@ fac_autobuy:
   # within 48 h signs in afresh (new 30 days; old cookies kept if it fails).
   # First one: 2026-12-07 09:05 (remember-me from 11-08 ends 12-08 22:43).
   relogin_before_hours: 48
+  # 2026-12-30 (user): dormant, as BOIL: no 6-hourly / 09:05 login check
+  # (FAC's Cloudflare every 6 h for nothing). Every 6 h in the daytime the
+  # browser only reads the remember-me expiry from its profile (no request);
+  # FAC is visited only to sign in afresh 48 h before it ends (or when it is
+  # missing) and when a TG link arms the buyer (it signs in at that point).
+  dormant: true
 
 # DMIT auto-buyer + probe group (watcher.dmit_autobuy, deploy/dmit-autobuy.service;
 # user, 2026-12-18). Target TYO.AS3.T1.WEE (PID 228, public regular plan,
@@ -256,6 +262,10 @@ dmit_autobuy:
   fox_humanize_seconds: 0.7
   chrome_executable: /root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers/chromium-1223/chrome-linux64/chrome
   login_check_hours: 6
+  # 2026-12-30 (user): dormant: no 6-hourly login check (19:37-20:24 it kept
+  # failing in Cloudflare's loop on 马年); signs in only when woken to order.
+  # DMIT restocks have no quantity cap, so the extra half minute is fine.
+  dormant: true
   # 12-18 test: AWS HK (leaves over IPv6) hung at Cloudflare's "Verifying..."
   # once in two tries; the other three passed every time -> AWS is standby.
   probe_exits:

@@ -96,6 +96,12 @@ DEFAULTS: Dict[str, Any] = {
     # room for retries instead of at expiry (on 2026-12-07 09:05 for the first
     # one). 0 = off.
     "relogin_before_hours": 48,
+    # Dormant (user, 2026-12-30): no routine login check, as BOIL. Every
+    # login_check_hours (not in the quiet hours) the browser only reads the
+    # "remember me" cookie's expiry from its profile, with no request to
+    # FAC; FAC is visited only when it is missing or ends within
+    # relogin_before_hours (sign in afresh) and when a link arms the buyer.
+    "dormant": False,
     "max_order_failures": 3,
     # Never order a link that is still hidden (user, 2026-11-08). A link is
     # public once it was posted on Telegram, or once its category shows up
@@ -480,6 +486,7 @@ class FacAutoBuyer:
         self.unconfirmed_checkout = False
         self.last_page_at = float("-inf")
         self.last_login_check = float("-inf")
+        self.remember_until: Optional[float] = None
         parse_quiet_hours(cfg["quiet_hours"])  # a typo fails at start
         self.quiet = False
         # Set after a start or the quiet hours: the next login check is told on TG.
@@ -640,6 +647,30 @@ class FacAutoBuyer:
         )
         # The old cookies are back and still valid: the account is logged in.
         return True
+
+    def remember_step(self) -> Optional[bool]:
+        """The dormant buyer's routine step: None = nothing to do (FAC not
+        visited), else the result of signing in afresh / again."""
+        until = self.remember_expiry()
+        before = float(self.cfg["relogin_before_hours"]) * 3600
+        self.remember_until = until
+        if until is not None and until - time.time() >= before:
+            LOG.info("dormant: remember-me ends %s, nothing to do",
+                     datetime.fromtimestamp(until, TAIPEI).strftime("%Y-%m-%d %H:%M"))
+            return None
+        LOG.info("dormant: remember-me %s, checking the login",
+                 "missing" if until is None else "ends within %.0f h" % (before / 3600))
+        ok = self.check_login()
+        self.remember_until = self.remember_expiry()
+        return ok
+
+    def dormant_text(self) -> str:
+        until = ("「记住我」到 %s（台湾时间），到期前 %g 小时白天自动重新登录"
+                 % (datetime.fromtimestamp(self.remember_until, TAIPEI).strftime("%Y-%m-%d %H:%M"),
+                    float(self.cfg["relogin_before_hours"])) if self.remember_until
+                 else "「记住我」没读到，下次白天检查时登录")
+        return ("✅ <b>FAC 抢购：已启动（休眠）</b>\n平时不访问 FAC、不查登录；TG 链接唤醒时先登录再抢。\n%s"
+                % until)
 
     def check_login(self) -> bool:
         self.goto(urljoin(self.base_url, "account"))
@@ -1156,9 +1187,19 @@ class FacAutoBuyer:
         self.switch.startup(self.marker_result())
         self.beat(state="watching", detail=self.idle_detail())
         login_every = float(self.cfg["login_check_hours"]) * 3600
+        dormant = bool(self.cfg["dormant"])
         if self.switch.control.paused():
             self.notify(ready_text("FAC", "已启动", [], "已暂停：%s" % (
                 self.switch.control.read().get("reason") or "在 Telegram 手动停止")))
+        elif dormant:
+            try:
+                self.chrome.start()
+                self.remember_until = self.remember_expiry()  # read from the profile, no request
+            except Exception:
+                LOG.exception("cannot read the remember-me cookie")
+            finally:
+                self.chrome.stop()
+            self.notify(self.dormant_text())
         elif in_quiet_hours(self.cfg["quiet_hours"]):
             self.notify(ready_text("FAC", "已启动", [], "夜间暂停中（台湾时间 %s）：不查登录，TG 照常叫醒；"
                                                       "结束时查登录后再报一次" % self.cfg["quiet_hours"]))
@@ -1182,10 +1223,12 @@ class FacAutoBuyer:
                         continue
                 elif self.login_due(login_every):
                     self.last_login_check = time.monotonic()
+                    if dormant:
+                        self.ready_why = None  # nothing to report at a start or 09:05
                     login = None
                     try:
                         self.chrome.start()
-                        login = self.check_login()
+                        login = self.remember_step() if dormant else self.check_login()
                     except Exception as exc:
                         LOG.exception("login check failed")
                         # Told at once, again every 12 h, retried in 15 min (user, 12-27).

@@ -113,6 +113,11 @@ DEFAULTS: Dict[str, Any] = {
     "marker_file": "data/dmit_autobuy_done.json",
     "trigger_dir": TRIGGER_DIR,
     "login_check_hours": 6,
+    # Dormant (user, 2026-12-30): no routine login check; the login is
+    # checked (and renewed) only when the probes / a trigger wake it to
+    # order. DMIT sells restocks without a quantity cap, so the ~30 s this
+    # adds don't matter; the 6-hourly check kept running into Cloudflare.
+    "dormant": False,
     "page_spacing_seconds": 1,
     "challenge_seconds": 45,
     # Checkout may hang: TG after checkout_alert_seconds, invoice list after checkout_wait_seconds.
@@ -1135,7 +1140,8 @@ class DmitAutoBuyer:
         return busy
 
     def idle_detail(self) -> str:
-        login = {True: "登录 ✓", False: "登录 ✗", None: "登录未查"}[self.login_ok]
+        login = {True: "登录 ✓", False: "登录 ✗",
+                 None: "登录下单时再查" if self.cfg["dormant"] else "登录未查"}[self.login_ok]
         if self.boil_paused:
             return "BOIL 可能在开抢：探寻暂停（浏览器内存让给 BOIL），TG/监控提醒照常。%s" % login
         return "探寻组：%s；上次 %s；下次约 %d 秒后。%s" % (
@@ -1143,7 +1149,14 @@ class DmitAutoBuyer:
             self.last_probe_text, self.probes.due_in(), login)
 
     def login_due(self) -> bool:
+        if self.cfg["dormant"]:
+            return False
         return time.monotonic() - self.last_login_check >= float(self.cfg["login_check_hours"]) * 3600
+
+    def dormant_text(self) -> str:
+        return ("✅ <b>DMIT 抢购：已启动（休眠）</b>\n平时不登录 DMIT，只有探寻组在查。"
+                "探寻组 / 监控 / TG 发现有货时才唤醒：先登录，再照常下单。\n%s"
+                % html.escape(self.idle_detail()))
 
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self._on_signal)
@@ -1165,6 +1178,9 @@ class DmitAutoBuyer:
                     continue
                 if self.switch.rearm():
                     LOG.info("resumed after a purchase; old marker archived")
+                if self.cfg["dormant"] and not startup_told:
+                    startup_told = True
+                    self.notify(self.dormant_text())
                 now = time.monotonic()
                 for trigger in take_triggers(self.trigger_dir):
                     LOG.info("trigger from %s: %s", trigger.get("source"), str(trigger.get("text"))[:120])
@@ -1226,13 +1242,27 @@ class DmitAutoBuyer:
 
     # -- one-off commands --------------------------------------------------
     def run_check_login(self) -> int:
+        """With --report the result goes to TG as well (a scheduled test of
+        the dormant buyer's buy line; user, 2026-12-30)."""
+        report = getattr(self.args, "report", False)
+        line = html.escape(str(self.cfg.get("proxy") or "直连"))
         try:
             self.chrome.start()
             ok = self.check_login()
-            print("logged in" if ok else "NOT logged in", "newest invoice:", self.known_invoice)
-            return 0 if ok else 1
+        except Exception as exc:
+            LOG.exception("login check failed")
+            if report:
+                self.notify("⚠️ <b>DMIT 抢购：登录测试出错</b>\n%s\n下单线路（%s）可能不通，有货时可能下不了单。"
+                            % (html.escape(str(exc)[:200]), line))
+            return 1
         finally:
             self.chrome.stop()
+        print("logged in" if ok else "NOT logged in", "newest invoice:", self.known_invoice)
+        if report:
+            self.notify("✅ <b>DMIT 抢购：登录测试正常</b>\n下单线路 %s，最新账单 #%s；继续休眠。" % (line, self.known_invoice)
+                        if ok else "⚠️ <b>DMIT 抢购：登录测试没通过</b>\n能打开 DMIT，但没登录上；"
+                        "请检查账号密码（data/dmit_account.env）。")
+        return 0 if ok else 1
 
     def run_dry_run(self) -> int:
         """Walk the order to the checkout and submit it without the ToS box
@@ -1280,6 +1310,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--chrome", help="Chromium executable (default: Playwright's)")
     parser.add_argument("--no-notify", action="store_true")
     parser.add_argument("--check-login", action="store_true", help="check/renew the login once and exit")
+    parser.add_argument("--report", action="store_true", help="with --check-login: send the result to TG")
     parser.add_argument("--dry-run", action="store_true",
                         help="walk --pid to checkout, submit WITHOUT ToS (no order), empty the cart, exit")
     parser.add_argument("--pid", type=int, help="with --dry-run: a PUBLIC in-stock PID (e.g. 197)")

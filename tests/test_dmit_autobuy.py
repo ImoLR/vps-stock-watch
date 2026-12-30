@@ -154,6 +154,24 @@ class LoginStateTest(unittest.TestCase):
         self.assertIsNone(self.state(self.Page([""])))
 
 
+class DormantTest(unittest.TestCase):
+    """Dormant (user, 2026-12-30): no routine login check at all."""
+
+    def buyer(self, dormant):
+        from watcher.dmit_autobuy import DmitAutoBuyer
+
+        buyer = DmitAutoBuyer.__new__(DmitAutoBuyer)
+        buyer.cfg = {"dormant": dormant, "login_check_hours": 6}
+        buyer.last_login_check = float("-inf")
+        return buyer
+
+    def test_dormant_never_due(self):
+        self.assertFalse(self.buyer(True).login_due())
+
+    def test_awake_due_after_start(self):
+        self.assertTrue(self.buyer(False).login_due())
+
+
 class ProbeGroupTest(unittest.TestCase):
     def test_three_exits_take_turns_each_ip_within_its_gap(self):
         probes, clock, told = group(rng=__import__("random").uniform)

@@ -236,6 +236,30 @@ class ReloginTest(unittest.TestCase):
         self.assertIn("没成功", buyer.sent[0])
 
 
+class DormantRememberTest(ReloginTest):
+    """Dormant (user, 2026-12-30): FAC is visited only near the remember-me end."""
+
+    def step(self, remember_left_h):
+        buyer, context, now = self.buyer(remember_left_h, True)
+        visits = []
+        buyer.goto = visits.append
+        with patch("watcher.fac_autobuy.time.time", return_value=now):
+            result = buyer.remember_step()
+        return buyer, result, visits, now
+
+    def test_far_from_expiry_sends_nothing_to_fac(self):
+        buyer, result, visits, now = self.step(100)
+        self.assertEqual((result, visits, buyer.sent), (None, [], []))
+        self.assertEqual(buyer.remember_until, now + 100 * 3600)
+
+    def test_near_expiry_signs_in_afresh(self):
+        buyer, result, visits, now = self.step(37)
+        self.assertTrue(result)
+        self.assertTrue(visits)
+        self.assertEqual(buyer.remember_until, now + 30 * 86400)
+        self.assertIn("已主动重新登录", buyer.sent[0])
+
+
 class UrlTest(unittest.TestCase):
     def test_classify(self):
         self.assertEqual(
