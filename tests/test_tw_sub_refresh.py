@@ -120,6 +120,54 @@ class RefresherRunTest(unittest.TestCase):
             self.assertEqual(telegram.send.call_count, 2)
 
 
+    def test_backup_line_is_kept_from_the_same_fetch(self):
+        """B's backup TW-8525 (user, 2026-12-31): its own outbound, its own IP;
+        a backup problem says B still buys through the main exit."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from watcher import tw_sub_refresh as tw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            refresher, telegram = self.refresher(tmp, hour=9)
+            refresher.cfg["backups"] = [{"name": "tw8525", "node": "TW-8525", "want_ip": "140.127.157.164",
+                                         "outbound_tag": "tw8525", "socks": "127.0.0.1:1093"}]
+            config_path = Path(refresher.cfg["xray_config"])
+            config = json.loads(config_path.read_text())
+            backup = parse_sub(sub(("u9", "45.78.30.28", "🇹🇼TW-8525")))[0]
+            config["outbounds"].append(outbound_of(backup, "tw8525"))
+            config_path.write_text(json.dumps(config))
+            ips = {"127.0.0.1:1092": "61.61.100.10", "127.0.0.1:1093": "140.127.157.164"}
+            # The entry address moved for both: each outbound gets it, under its own tag.
+            moved = sub(("u1", "38.175.199.77", "🇹🇼TW-4789"), ("u9", "38.175.199.77", "🇹🇼TW-8525"))
+            ok = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(refresher, "fetch", return_value=(moved, "")), \
+                    mock.patch.object(tw, "trace", side_effect=lambda socks, timeout=20: ips[socks]), \
+                    mock.patch.object(tw.subprocess, "run", return_value=ok), mock.patch.object(tw.time, "sleep"):
+                self.assertEqual(refresher.run(), 0)
+            config = json.loads(config_path.read_text())
+            self.assertEqual(node_in_config(config, "tw4789")["address"], "38.175.199.77")
+            self.assertEqual(node_in_config(config, "tw8525")["address"], "38.175.199.77")
+            self.assertEqual(node_in_config(config, "tw8525")["uuid"], "u9")
+            text = telegram.send.call_args.args[0]
+            self.assertIn("备用 订阅里 TW-8525", text)
+            self.assertIn("备用 TW-8525 → 140.127.157.164 ✓", text)
+            self.assertEqual(refresher.state["backups"]["tw8525"]["node"], "TW-8525")
+            # The backup left its IP and no other node has it: told, B still buys.
+            ips["127.0.0.1:1093"] = "163.14.1.1"
+            with mock.patch.object(refresher, "fetch", return_value=(moved, "")), \
+                    mock.patch.object(tw, "trace", side_effect=lambda socks, timeout=20: ips[socks]), \
+                    mock.patch.object(refresher, "scan_for", return_value=(None, {})) as scan:
+                self.assertEqual(refresher.run(), 2)
+            # The main line's node is never offered to the backup's scan.
+            self.assertEqual([n["name"] for n in scan.call_args.args[0]], [])
+            text = telegram.send.call_args.args[0]
+            self.assertIn("备用 TW-8525 现在出口是 163.14.1.1", text)
+            self.assertIn("B 号照常能抢", text)
+            self.assertNotIn("B 号抢不了", text)
+
     def test_quota_and_expiry_warnings(self):
         from watcher.tw_sub_refresh import Refresher
 

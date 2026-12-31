@@ -415,9 +415,9 @@ boil_autobuy:
   # Every account is dormant anyway, so this costs no requests.
   quiet_hours: ""
   # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
-  # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10 only
+  # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10
   # (AS9919 Taoyuan, the friend's TW sub): node TW-4789 :1092,
-  # boil-exit-tw61.service (xray), no backup. The PQS TW box's IP
+  # boil-exit-tw61.service (xray); backup TW-8525 :1093 since 12-31. The PQS TW box's IP
   # (:1091) is the lottery account C's alone. Its own trigger queue (the relay
   # and the monitor fan each trigger out), files, browser profile and port.
   accounts:
@@ -450,9 +450,12 @@ boil_autobuy:
       # it: renew, log in, buy as usual.
       dormant: true
       wake_slot: 1  # on an alert window: wakes 5-15 s after it opens (user, 2026-12-15; 5-15 s since 12-18, was 10-20)
-      # No backup (user, 2026-12-15: B uses the 61 IP only; TW-4876 :1093 is
-      # gone from the sub). Must stay [] or B would inherit A's 158.
-      backup_exits: []
+      # Backup (user, 2026-12-31): TW-8525 of the same TW sub, 140.127.157.164
+      # (TANet, another ASN than the 61 IP), :1093 in boil-exit-tw61, B's
+      # alone. Was [] since 12-15 (TW-4876 left the sub). Never empty this
+      # key: without it B would inherit A's 158.
+      backup_exits:
+        - {name: tw8525, proxy: "socks5://127.0.0.1:1093"}
     # Lottery account C (user, 2026-12-15; a coworker's own account, login in
     # data/boil_c_account.env, never in git): $115 balance, buys only the blind
     # box. boil-autobuy-c.service (--account c). Every browser of it is
@@ -554,10 +557,15 @@ voice_guard:
 # gone or off that IP makes it look for another node on it (user,
 # 2026-12-17: the entry address changed and B's tunnel died unnoticed).
 # Telegram: morning summary + changes/problems. tw-sub-refresh.timer.
+# B's backup exit (user, 2026-12-31) is kept the same way from the same fetch.
+# The sub's other stable nodes (TW-9617 140.127.157.159, TW-8554
+# 140.127.170.242 on 12-31) stay unused: a dead line is moved to them by hand.
 tw_sub_refresh:
   enabled: true
   node: TW-4789
   want_ip: 61.61.100.10
+  backups:
+    - {name: tw8525, node: TW-8525, want_ip: 140.127.157.164, outbound_tag: tw8525, socks: "127.0.0.1:1093"}
 
 # Daily exit check (user, 2026-12-26; watcher.exit_check, exit-check.timer
 # 06:10 TW, after the 04:00 IP changes): one Cloudflare trace request through
@@ -566,7 +574,7 @@ tw_sub_refresh:
 # Problems (checked again after 5 min) -> TG; all good -> log only.
 exit_check:
   enabled: true
-  expect_ip: {tw61: 61.61.100.10, nexkr: 218.50.130.172}
+  expect_ip: {tw61: 61.61.100.10, tw8525: 140.127.157.164, nexkr: 218.50.130.172}
 
 suspicious_keywords:
   - test

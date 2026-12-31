@@ -17,6 +17,12 @@ at night, again every ``problem_repeat_hours`` while it lasts, and once more
 when it works again (2026-12-21..26 it crashed every run for five days and
 nobody heard: the user wants every failure told). Each fetch is logged to
 history.jsonl so we learn when the subscription changes.
+
+``backups`` (user, 2026-12-31): B's backup exit, another node of the same
+subscription on its own IP (TW-8525, 140.127.157.164 TANet, :1093), is kept
+the same way from the same fetch: changed fields applied, a node gone or off
+its IP replaced by another node on that IP, failures told (B can still buy
+through the main exit then).
 """
 from __future__ import annotations
 
@@ -58,7 +64,12 @@ DEFAULTS: Dict[str, Any] = {
     "keep_copies": 30,
     "problem_repeat_hours": 12,         # a lasting failure is told again this often
     "expire_warn_days": 3,              # the subscription ends within this: say so
+    # More exits kept from the same subscription, each its own outbound in the
+    # same xray config: [{name, label, node, want_ip, outbound_tag, socks}].
+    "backups": [],
 }
+
+MAIN_TAIL = "修好之前 B 号抢不了。"
 
 
 def parse_sub(raw: str) -> List[Dict[str, str]]:
@@ -161,11 +172,12 @@ class Refresher:
             old.unlink()
         return raw, info
 
-    def apply(self, node: Dict[str, str]) -> None:
-        """Put ``node`` into the tunnel's outbound (backup, test, restart)."""
+    def apply(self, node: Dict[str, str], tag: Optional[str] = None) -> None:
+        """Put ``node`` into the tunnel's outbound ``tag`` (backup, test, restart)."""
+        tag = tag or str(self.cfg["outbound_tag"])
         path = Path(self.cfg["xray_config"])
         config = json.loads(path.read_text("utf-8"))
-        config["outbounds"] = [outbound_of(node, self.cfg["outbound_tag"]) if item.get("tag") == self.cfg["outbound_tag"]
+        config["outbounds"] = [outbound_of(node, tag) if item.get("tag") == tag
                                else item for item in config["outbounds"]]
         shutil.copy2(path, path.with_name("%s.bak-%s" % (path.name, datetime.now().strftime("%Y%m%d-%H%M%S"))))
         # xray picks the format by the extension: "config.new" was refused
@@ -181,14 +193,14 @@ class Refresher:
         subprocess.run(["systemctl", "restart", self.cfg["unit"]], check=True)
         time.sleep(2)
 
-    def scan_for(self, nodes: List[Dict[str, str]], want: str) -> tuple:
+    def scan_for(self, nodes: List[Dict[str, str]], want: str, known_names: Optional[List[str]] = None) -> tuple:
         """Each node, one at a time, through a temporary xray: the first that
         leaves via ``want``, and every IP seen (for the message)."""
         port = int(self.cfg["scan_port"])
         config_path = self.dir / "scan.json"
         seen: Dict[str, List[str]] = {}
         # Nodes seen on that IP before go first.
-        known = set(self.state.get("known_names") or [])
+        known = set(self.state.get("known_names") if known_names is None else known_names)
         order = sorted(nodes, key=lambda node: node["name"] not in known)
         for node in order:
             config = {"log": {"loglevel": "error"},
@@ -220,7 +232,7 @@ class Refresher:
             code, problem = self.check()
         except Exception as exc:
             LOG.exception("the check failed")
-            code, problem = 1, "检查程序出错：%s: %s" % (type(exc).__name__, str(exc)[:300])
+            code, problem = 1, "检查程序出错：%s: %s\n%s" % (type(exc).__name__, str(exc)[:300], MAIN_TAIL)
         self.problem(problem)
         return code
 
@@ -232,7 +244,7 @@ class Refresher:
         if text:
             if text != old or now - told >= float(self.cfg["problem_repeat_hours"]) * 3600:
                 since = self.state.get("problem_since") if text == old else None
-                self.notify("⚠️ <b>B号出口（台湾校园订阅）有问题</b>\n%s%s\n修好之前 B 号抢不了。"
+                self.notify("⚠️ <b>B号出口（台湾校园订阅）有问题</b>\n%s%s"
                             % (html.escape(text), "\n（从 %s 起一直这样）" % since if since else ""), urgent=True)
                 self.state["problem_told"] = now
             if text != old:
@@ -248,9 +260,22 @@ class Refresher:
             return
         self.save()
 
+    def lines(self) -> List[Dict[str, Any]]:
+        """The exits kept from the subscription: the main one, then the backups."""
+        main = {"key": "", "label": "", "node": self.cfg["node"], "want_ip": self.cfg["want_ip"],
+                "outbound_tag": self.cfg["outbound_tag"], "socks": self.cfg["socks"]}
+        backups = [dict(item, key=str(item["name"]), label=str(item.get("label") or "备用"))
+                   for item in self.cfg.get("backups") or []]
+        return [main] + backups
+
+    def line_state(self, line: Dict[str, Any]) -> Dict[str, Any]:
+        """Where a line keeps node / known_names / last_ok (the main one at the top, as before)."""
+        if not line["key"]:
+            return self.state
+        return self.state.setdefault("backups", {}).setdefault(line["key"], {})
+
     def check(self) -> tuple:
         """(exit code, problem text or "")."""
-        want, tag = str(self.cfg["want_ip"]), str(self.cfg["outbound_tag"])
         name = str(self.state.get("node") or self.cfg["node"])
         entry: Dict[str, Any] = {"t": datetime.now().isoformat(timespec="seconds"), "node": name}
         try:
@@ -260,44 +285,94 @@ class Refresher:
             entry["error"] = str(exc)[:200]
             self.log(entry)
             return 1, ("订阅拉不下来：%s\n多次都这样的话，订阅地址可能失效了，要找朋友要新的订阅地址"
-                       "（放进 %s/sub.url）。" % (str(exc)[:200], self.cfg["data_dir"]))
+                       "（放进 %s/sub.url）。\n%s" % (str(exc)[:200], self.cfg["data_dir"], MAIN_TAIL))
         nodes = parse_sub(raw)
         sub_hash = hashlib.sha256(raw.encode()).hexdigest()[:12]
         entry.update(nodes=len(nodes), entries=sorted({n["address"] for n in nodes}), hash=sub_hash,
                      sub_changed=sub_hash != self.state.get("hash"), userinfo=info)
         if not nodes:
             self.log(entry)
-            return 1, ("订阅拉下来了，但里面一个节点都没有（订阅过期或流量用完？%s）\n要找朋友要新的订阅地址。"
-                       % (self.usage(info).strip() or "没有流量信息"))
+            return 1, ("订阅拉下来了，但里面一个节点都没有（订阅过期或流量用完？%s）\n要找朋友要新的订阅地址。\n%s"
+                       % (self.usage(info).strip() or "没有流量信息", MAIN_TAIL))
+        news: List[str] = []
+        problems: List[str] = []
+        status: List[str] = []
+        main_ok = all_ok = True
+        failed = False  # a new config refused: exit code 1, as before
+        # Another line's current node is never taken over by a scan.
+        taken = {str(self.line_state(line).get("node") or line["node"]) for line in self.lines()}
+        for line in self.lines():
+            result = self.check_line(line, nodes, taken)
+            if line["key"]:
+                entry.setdefault("backups", {})[line["key"]] = result["entry"]
+            else:
+                entry.update(result["entry"])
+            taken.add(result["name"])
+            prefix = "%s " % line["label"] if line["label"] else ""
+            news += ["%s%s" % (prefix, text) for text in result["news"]]
+            if result["problem"]:
+                problems.append("%s%s" % (prefix, result["problem"]))
+            status.append("%s%s → %s %s" % (prefix, result["name"], result["ip"] or "不通", "✓" if result["ok"] else "✗"))
+            all_ok = all_ok and result["ok"]
+            failed = failed or result["failed"]
+            main_ok = main_ok and (result["ok"] or bool(line["key"]))
+        self.state.update(hash=sub_hash, entries=entry["entries"])
+        self.save()
+        self.log(entry)
+        used = self.usage(info)
+        if news:
+            self.notify("🔧 <b>B号出口（台湾校园订阅）</b>\n%s\n现在：%s%s"
+                        % ("\n".join(html.escape(n) for n in news), html.escape("；".join(status)), used))
+        elif self.hour in [int(h) for h in self.cfg["summary_hours"]]:
+            self.notify("📡 <b>B号出口每日检查</b>：%s\n过去 24 小时：%s%s"
+                        % (html.escape("；".join(status)), html.escape(self.day_changes()), used))
+        problem = "\n".join(problems)
+        if problem:
+            problem += "\n" + (MAIN_TAIL if not main_ok else "主出口正常，B 号照常能抢，只是暂时没有备用。")
+        warn = "\n".join(text for text in (self.expire_warning(info), self.quota_warning(info)) if text)
+        if warn:
+            problem = "%s\n%s" % (problem, warn) if problem else warn
+        return (1 if failed else 0 if all_ok else 2), problem
+
+    def check_line(self, line: Dict[str, Any], nodes: List[Dict[str, str]], taken: set) -> Dict[str, Any]:
+        """Keep one exit on its node and IP: {name, ip, ok, failed, news, problem, entry}."""
+        want, tag = str(line["want_ip"]), str(line["outbound_tag"])
+        state = self.line_state(line)
+        name = str(state.get("node") or line["node"])
+        entry: Dict[str, Any] = {"node": name}
         node = find_node(nodes, name)
         config = json.loads(Path(self.cfg["xray_config"]).read_text("utf-8"))
         current = node_in_config(config, tag)
         news: List[str] = []
         problem = ""
+        out = {"name": name, "ip": "", "ok": False, "failed": False, "news": news, "problem": "", "entry": entry}
         if node is not None:
             changed = differences(current, node)
             entry["changed"] = changed
             if changed:
                 try:
-                    self.apply(node)
+                    self.apply(node, tag)
                 except Exception as exc:
                     entry["error"] = str(exc)[:300]
-                    self.log(entry)
-                    return 1, "订阅里 %s 的%s变了，但新配置没能换上：%s" % (name, "、".join(changed), str(exc)[:300])
+                    out["failed"] = True
+                    out["problem"] = "订阅里 %s 的%s变了，但新配置没能换上：%s" % (name, "、".join(changed), str(exc)[:300])
+                    return out
                 news.append("订阅里 %s 的%s变了，已更新隧道配置并重启。" % (name, "、".join(changed)))
-        ip = trace(self.cfg["socks"])
+        ip = trace(str(line["socks"]))
         entry["ip"] = ip
         if node is None or ip != want:
             why = ("%s 不在订阅里了" % name if node is None else
                    "%s 现在出口是 %s，不是 %s" % (name, ip or "（不通）", want))
             LOG.warning("%s: looking for another node on %s", why, want)
-            found, seen = self.scan_for([n for n in nodes if n["name"] != name], want)
+            found, seen = self.scan_for([n for n in nodes if n["name"] != name and
+                                         not any(find_node([n], t) for t in taken)],
+                                        want, list(state.get("known_names") or []))
             entry["scan"] = {ip_: len(names) for ip_, names in seen.items()}
             if found is not None:
-                self.apply(found)
-                ip = trace(self.cfg["socks"])
+                self.apply(found, tag)
+                ip = trace(str(line["socks"]))
                 entry.update(moved_to=found["name"], ip=ip)
-                news.append("%s，B号出口已换到 %s（%s）。" % (why, found["name"], ip or "测试不通"))
+                news.append("%s，B号%s出口已换到 %s（%s）。" % (why, line["label"], found["name"], ip or "测试不通"))
                 name = found["name"]
             else:
                 top = sorted(seen.items(), key=lambda item: -len(item[1]))[:6]
@@ -305,29 +380,14 @@ class Refresher:
                            "可能要找朋友问问那个节点 / 要新的订阅地址。"
                            % (why, want, len(nodes) - (node is not None),
                               "、".join("%s×%d" % (k, len(v)) for k, v in top)))
-        self.state.update(node=name, hash=sub_hash, entries=entry["entries"])
+        state["node"] = name
         if ip == want:
-            self.state["known_names"] = sorted(set(self.state.get("known_names") or []) | {name})
-            self.state["last_ok"] = entry["t"]
-        self.save()
-        self.log(entry)
-        used = self.usage(info)
-        if news:
-            self.notify("🔧 <b>B号出口（台湾校园订阅）</b>\n%s\n现在：%s → %s %s%s"
-                        % ("\n".join(html.escape(n) for n in news), html.escape(name), html.escape(ip or "不通"),
-                           "✓" if ip == want else "✗", used))
-        elif self.hour in [int(h) for h in self.cfg["summary_hours"]]:
-            self.notify("📡 <b>B号出口每日检查</b>：%s → %s %s\n过去 24 小时：%s%s"
-                        % (html.escape(name), html.escape(ip or "不通"), "✓" if ip == want else "✗",
-                           html.escape(self.day_changes()), used))
-        if ip == want:
-            problem = ""
+            state["known_names"] = sorted(set(state.get("known_names") or []) | {name})
+            state["last_ok"] = datetime.now().isoformat(timespec="seconds")
         elif not problem:
             problem = "出口测试不通过：%s → %s（应该是 %s）" % (name, ip or "不通", want)
-        warn = "\n".join(text for text in (self.expire_warning(info), self.quota_warning(info)) if text)
-        if warn:
-            problem = "%s\n%s" % (problem, warn) if problem else warn
-        return (0 if ip == want else 2), problem
+        out.update(name=name, ip=ip, ok=ip == want, problem="" if ip == want else problem)
+        return out
 
     def expire_warning(self, info: str) -> str:
         """Text when the subscription ends within expire_warn_days."""
@@ -381,9 +441,13 @@ class Refresher:
                 continue
             if at.timestamp() < cutoff:
                 continue
-            if row.get("changed") or row.get("moved_to"):
-                lines.append("%s %s" % (at.strftime("%m-%d %H:%M"), "；".join(row.get("changed") or [])
-                                        or "换到 %s" % row.get("moved_to")))
+            moves = []
+            for label, part in [("", row)] + [("备用 ", part) for part in (row.get("backups") or {}).values()]:
+                if part.get("changed") or part.get("moved_to"):
+                    moves.append("%s%s" % (label, "；".join(part.get("changed") or [])
+                                           or "换到 %s" % part.get("moved_to")))
+            if moves:
+                lines.append("%s %s" % (at.strftime("%m-%d %H:%M"), "；".join(moves)))
             elif row.get("sub_changed"):
                 lines.append("%s 订阅内容变了（这个节点没变）" % at.strftime("%m-%d %H:%M"))
         return "\n" + "\n".join(lines) if lines else "订阅和节点都没变"
