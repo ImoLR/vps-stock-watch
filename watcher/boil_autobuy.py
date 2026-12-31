@@ -1203,7 +1203,7 @@ class BoilAutoBuyer:
         self.browser_mode = mode in ("browser", "camoufox")
         self.fox = mode == "camoufox"  # every browser of this account is Camoufox
         # A backup exit may still be Camoufox alone (``browser: camoufox``,
-        # user 2026-12-31: B's tw8525, where plain Chromium kept spinning).
+        # user 2026-12-31: B's backup, first tw8525 where plain Chromium kept spinning).
         for exit_ in self.exits:
             if exit_.browser not in ("", "camoufox"):
                 raise SystemExit("exit %s: browser can only be camoufox, not %r" % (exit_.name, exit_.browser))

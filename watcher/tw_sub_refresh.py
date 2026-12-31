@@ -19,7 +19,7 @@ nobody heard: the user wants every failure told). Each fetch is logged to
 history.jsonl so we learn when the subscription changes.
 
 ``backups`` (user, 2026-12-31): B's backup exit, another node of the same
-subscription on its own IP (TW-8525, 140.127.157.164 TANet, :1093), is kept
+subscription on its own IP (TW-8554, 140.127.170.242 TANet, :1093), is kept
 the same way from the same fetch: changed fields applied, a node gone or off
 its IP replaced by another node on that IP, failures told (B can still buy
 through the main exit then).
