@@ -663,6 +663,55 @@ class BuyerTest(unittest.TestCase):
             with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), self.assertRaises(SystemExit):
                 ba.BoilAutoBuyer(config, args)
 
+    def test_chromium_account_with_one_camoufox_exit(self):
+        """B (user, 2026-12-31): tw61 stays Chromium, its backup tw8525 is
+        Camoufox (own _fox profiles, B's one identity, Camoufox's clicker)."""
+        from watcher import fac_autobuy, fox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(no_notify=True, dry_run_url=None, check_login=False, tos_probe_url=None,
+                                      account="b")
+            profile = str(Path(tmp) / "b_profile")
+            config = {"boil_autobuy": {
+                "label": "A号", "marker_file": str(Path(tmp) / "done.json"),
+                "cookie_file": str(Path(tmp) / "cookies.json"), "clearance_file": str(Path(tmp) / "cl.json"),
+                "proxy": "socks5://127.0.0.1:1089", "exit_name": "hk99u",
+                "accounts": {"b": {
+                    "label": "B号", "order_mode": "browser", "chrome_executable": "/x/chrome",
+                    "account_file": str(Path(tmp) / "b.env"), "marker_file": str(Path(tmp) / "b_done.json"),
+                    "cookie_file": str(Path(tmp) / "b_cookies.json"), "clearance_file": str(Path(tmp) / "b_cl.json"),
+                    "trigger_dir": str(Path(tmp) / "b_triggers"), "promo_file": str(Path(tmp) / "b_promo.json"),
+                    "browser_profile": profile, "browser_port": 9296,
+                    "proxy": "socks5://127.0.0.1:1092", "exit_name": "tw61", "dormant": True,
+                    "backup_exits": [{"name": "tw8525", "proxy": "socks5://127.0.0.1:1093",
+                                      "browser": "camoufox"}]}}}}
+            with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), \
+                    patch.object(ba, "telegram_credentials", return_value={"token": None, "chat_id": None}):
+                buyer = ba.BoilAutoBuyer(config, args)
+            tw61, tw8525 = buyer.exits
+            self.assertFalse(buyer.fox)
+            self.assertEqual((tw61.fox, tw8525.fox), (False, True))
+            chrome = buyer.new_browser(profile + "_buy", 9297, tw61)
+            self.assertIsInstance(chrome, fac_autobuy.ChromeSession)
+            self.assertEqual(chrome.executable, "/x/chrome")
+            firefox = buyer.new_browser(profile + "_standby", 9298, tw8525)
+            self.assertIsInstance(firefox, fox.FoxSession)
+            self.assertEqual(firefox.profile_dir, Path(profile + "_standby_fox"))
+            self.assertEqual(firefox.identity_file, Path(profile + ".fox.json"))
+            self.assertEqual(firefox.proxy, "socks5://127.0.0.1:1093")
+            renewal = buyer.new_browser(profile, 9296, tw8525)
+            self.assertEqual(renewal.profile_dir, Path(profile + "_fox"))
+            self.assertEqual(buyer.clicker(tw8525).first, fox.TurnstileClicker().first)
+            self.assertEqual(buyer.clicker(tw61).first, 6.0)
+            # The Camoufox standby holding the buy slot's profile still frees it.
+            buyer.buy_chrome = buyer.new_browser(profile + "_buy", 9297, tw8525)
+            self.assertEqual(buyer.browser_slot(standby=True), (profile + "_standby", 9298))
+            buyer.standby, buyer.buy_chrome = buyer.buy_chrome, None
+            self.assertEqual(buyer.browser_slot(standby=False), (profile + "_standby", 9298))
+            config["boil_autobuy"]["accounts"]["b"]["backup_exits"][0]["browser"] = "firefox"
+            with patch.object(ba, "STATUS_DIR", str(Path(tmp) / "status")), self.assertRaises(SystemExit):
+                ba.BoilAutoBuyer(config, args)
+
     def test_camoufox_identity_is_drawn_once_and_reused(self):
         from watcher import fox
 

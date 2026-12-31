@@ -95,6 +95,8 @@ from .telegram import TelegramClient, TelegramError
 LOG = logging.getLogger("boil_autobuy")
 NAME = "boil"
 STATUS_DIR = "data/autobuy"
+# Profiles of a Camoufox exit of a Chromium account: <profile>_fox (see new_browser).
+FOX_SUFFIX = "_fox"
 DEFAULTS: Dict[str, Any] = {
     "base_url": "https://cloud.boil.network/",
     "account_file": "data/boil_account.env",
@@ -261,6 +263,10 @@ DEFAULTS: Dict[str, Any] = {
     # move (default 1.5 s) is capped here: about 0.8 s less per click (user,
     # 2026-12-15: as fast as it reasonably goes). 0 keeps Camoufox's default.
     "fox_humanize_seconds": 0.7,
+    # Chromium to run ("" = this venv Playwright's build). An account with a
+    # Camoufox exit runs in .venv-fox (Playwright 1.62) but keeps the 1.60
+    # Chromium build it had in .venv.
+    "chrome_executable": "",
     "clearance_file": "data/boil_clearance.json",
     "clearance_timeout_seconds": 60,
     # While links are armed a try that has not passed by then is given up
@@ -412,13 +418,15 @@ class Exit:
     session)."""
 
     def __init__(self, name: str, proxy: str, path: Path, main: bool = False, family: str = "", via: str = "",
-                 jar_path: Optional[Path] = None):
+                 jar_path: Optional[Path] = None, browser: str = ""):
         self.name = name
         self.proxy = proxy
         self.path = path
         self.main = main
         self.family = family  # the IP family BOIL must see here (default: exit_family)
         self.via = via        # an IPv6 relay: the IPv4 exit whose tunnel it rides on
+        self.browser = browser  # "camoufox": this exit's browsers are Camoufox though the account's are Chromium
+        self.fox = browser == "camoufox"  # set again once the account's order_mode is known
         self.jar = requests.cookies.RequestsCookieJar()  # this exit's BOIL session (login, cart)
         self.jar_path = jar_path
         self.login_at: Optional[float] = None  # monotonic: logged in here (this sale signal)
@@ -1164,7 +1172,8 @@ class BoilAutoBuyer:
                  clearance_path.with_name("%s_%s%s" % (clearance_path.stem, item["name"], clearance_path.suffix)),
                  family=str(item.get("family") or ""), via=str(item.get("via") or ""),
                  jar_path=self.cookie_path.with_name("%s_%s%s" % (self.cookie_path.stem, item["name"],
-                                                                  self.cookie_path.suffix)))
+                                                                  self.cookie_path.suffix)),
+                 browser=str(item.get("browser") or ""))
             for item in (cfg["backup_exits"] or []) if self.main_exit.proxy]
         # The configured main exit; after a fail-over it becomes main again
         # once it can be used and no sale is near (see go_home).
@@ -1193,6 +1202,12 @@ class BoilAutoBuyer:
             raise SystemExit("order_mode must be http, browser or camoufox, not %r" % mode)
         self.browser_mode = mode in ("browser", "camoufox")
         self.fox = mode == "camoufox"  # every browser of this account is Camoufox
+        # A backup exit may still be Camoufox alone (``browser: camoufox``,
+        # user 2026-12-31: B's tw8525, where plain Chromium kept spinning).
+        for exit_ in self.exits:
+            if exit_.browser not in ("", "camoufox"):
+                raise SystemExit("exit %s: browser can only be camoufox, not %r" % (exit_.name, exit_.browser))
+            exit_.fox = self.fox or exit_.browser == "camoufox"
         self.buy_chrome: Any = None
         self.buy_chrome_exit: Optional[Exit] = None
         self.buy_thread: Optional[threading.Thread] = None
@@ -1262,12 +1277,16 @@ class BoilAutoBuyer:
         a PAC (only BOIL and Cloudflare's challenge host go through the
         tunnel), or Camoufox through the tunnel; never straight from this
         host, even with the tunnel down. ``playwright``: the one the
-        buy and standby browsers share (one per thread)."""
+        buy and standby browsers share (one per thread). A Camoufox exit
+        of a Chromium account keeps its profiles apart (``<profile>_fox``:
+        Firefox can't open a Chromium profile) and the account's one identity."""
         proxy = exit_.proxy
         extra = {"playwright": playwright} if playwright is not None else {}
-        if self.fox:
+        if exit_.fox:
             from .fox import FoxSession
 
+            if not self.fox:
+                profile += FOX_SUFFIX
             return FoxSession(profile, str(self.cfg["fox_identity_file"] or "%s.fox.json" % self.cfg["browser_profile"]),
                               proxy, str(self.cfg["fox_os"]), str(self.cfg["fox_locale"]), str(self.cfg["fox_timezone"]),
                               float(self.cfg["fox_humanize_seconds"] or 0), **extra)
@@ -1276,7 +1295,7 @@ class BoilAutoBuyer:
         args = []
         if proxy:
             args.append("--proxy-pac-url=" + pac_script([urlparse(self.base_url).hostname, "challenges.cloudflare.com"], proxy))
-        return ChromeSession(chrome_executable(), profile, port, args, **extra)
+        return ChromeSession(str(self.cfg["chrome_executable"] or "") or chrome_executable(), profile, port, args, **extra)
 
     def order_playwright(self) -> Any:
         """The Playwright the buy and standby browsers share (accounts with
@@ -1296,21 +1315,23 @@ class BoilAutoBuyer:
         buy = (str(self.cfg["buy_browser_profile"] or "%s_buy" % self.cfg["browser_profile"]),
                int(self.cfg["buy_browser_port"] or int(self.cfg["browser_port"]) + 1))
         spare = (self.standby_profile(), int(self.cfg["standby_browser_port"] or buy[1] + 1))
-        taken = {str(getattr(c, "profile_dir", "")) for c in (self.buy_chrome, self.standby) if c is not None}
+        taken = {str(getattr(c, "profile_dir", "")).removesuffix(FOX_SUFFIX) for c in (self.buy_chrome, self.standby)
+                 if c is not None}
         for slot in ((spare, buy) if standby else (buy, spare)):
             if str(Path(slot[0])) not in taken:
                 return slot
         raise RuntimeError("both browser profiles are in use")
 
-    def clicker(self) -> Any:
+    def clicker(self, exit_: Exit) -> Any:
         """Clicks Cloudflare's box when a challenge stops at it (see
         browser_reload_seconds), counted from the page being open: plain
         Chromium after 6 s (as the FAC buyer; it usually passes by itself in
         ~5 s, and an early click on the spinner only slowed it: 14 and 20 s
-        vs a 9 s median on 2026-12-17), gliding the mouse there first."""
+        vs a 9 s median on 2026-12-17), gliding the mouse there first.
+        ``exit_``: the exit of the browser it clicks in."""
         from .fox import TurnstileClicker
 
-        return TurnstileClicker(move=not self.fox) if self.fox else TurnstileClicker(first=6.0, every=12.0, move=True)
+        return TurnstileClicker() if exit_.fox else TurnstileClicker(first=6.0, every=12.0, move=True)
 
     def save_debug(self, label: str, page: Any) -> None:
         """Keep a stuck challenge page (HTML + screenshot) for a look later."""
@@ -1823,7 +1844,7 @@ class BoilAutoBuyer:
                 chrome.page.goto(urljoin(self.base_url, "cart.php?a=view"), wait_until="domcontentloaded",
                                  timeout=min(40.0, timeout) * 1000)
                 opened = time.monotonic()
-                clicker = self.clicker()  # its wait counts from the open page, not the browser start
+                clicker = self.clicker(exit_)  # its wait counts from the open page, not the browser start
                 # Passed: the cookie is set and the shop's own page is back (on the
                 # way the title is briefly a token, and the page navigates).
                 deadline = now + timeout
@@ -1851,7 +1872,7 @@ class BoilAutoBuyer:
                             chrome.page.reload(wait_until="domcontentloaded", timeout=20000)
                         except Exception:
                             LOG.debug("reload failed", exc_info=True)
-                        clicker = self.clicker()
+                        clicker = self.clicker(exit_)
                 if cookie is not None:
                     self.note_browser_ip(exit_, chrome.page)
                 elif not block_title:
@@ -1865,7 +1886,7 @@ class BoilAutoBuyer:
                         break
                     except Exception:  # still navigating
                         time.sleep(1)
-                if cookie is not None and not ua and self.fox:
+                if cookie is not None and not ua and exit_.fox:
                     from .fox import load_identity, user_agent
 
                     ua = user_agent(load_identity(chrome.identity_file, chrome.os_name, chrome.locale, chrome.timezone))
@@ -2326,7 +2347,7 @@ class BoilAutoBuyer:
             LOG.warning("standby browser: account page did not open (exit %s)", target.name, exc_info=True)
         self.last_page_at = time.monotonic()
         self.standby, self.standby_exit, self.standby_ok, self.repairing = chrome, target, False, False
-        self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+        self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(target), time.monotonic(), False
         self.tend_standby()
 
     def tend_standby(self) -> None:
@@ -2380,7 +2401,7 @@ class BoilAutoBuyer:
                 page.goto(urljoin(self.base_url, "clientarea.php"), wait_until="commit", timeout=10000)
             except Exception:
                 LOG.debug("standby reload failed", exc_info=True)
-            self.repair_clicker = self.clicker()
+            self.repair_clicker = self.clicker(exit_)
         elif waited >= 2 * float(self.cfg["browser_challenge_seconds"]):
             LOG.warning("browser on exit %s did not pass in %.0fs: closed", exit_.name, waited)
             exit_.stale = True
@@ -2412,7 +2433,7 @@ class BoilAutoBuyer:
         self.standby_ok = self.repairing = False
         if old is not None and old.running and old_exit is not None and old_exit.stale:
             self.standby, self.standby_exit, self.repairing, self.standby_ok = old, old_exit, True, False
-            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(old_exit), time.monotonic(), False
         elif old is not None:
             try:
                 self._cookies_from(old, old_exit)
@@ -2450,7 +2471,7 @@ class BoilAutoBuyer:
         self.buy_chrome = self.buy_chrome_exit = None
         if self.standby is None:
             self.standby, self.standby_exit, self.repairing, self.standby_ok = chrome, exit_, True, False
-            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(), time.monotonic(), False
+            self.repair_clicker, self.repair_since, self.repair_reloaded = self.clicker(exit_), time.monotonic(), False
         else:
             try:
                 chrome.stop()
@@ -2500,7 +2521,7 @@ class BoilAutoBuyer:
             if not challenged and text:
                 challenged = True
                 LOG.warning("buy browser: Cloudflare challenge on %s (exit %s)", page.url, self.exit.name)
-                clicker = self.clicker()
+                clicker = self.clicker(self.exit)
                 if reload_ok:
                     reload_at = time.monotonic() + float(self.cfg["browser_reload_seconds"])
             if challenged and leave_ok:
@@ -2517,7 +2538,7 @@ class BoilAutoBuyer:
                     page.reload(wait_until="domcontentloaded")
                 except Exception:
                     LOG.debug("reload failed", exc_info=True)
-                clicker = self.clicker()
+                clicker = self.clicker(self.exit)
             if time.monotonic() > deadline:
                 self.save_debug("buy-%s-failed" % self.exit.name, page)
                 self.exit.stale = True

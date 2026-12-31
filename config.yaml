@@ -441,7 +441,11 @@ boil_autobuy:
       clearance_file: data/boil_b_clearance.json
       # Orders clicked through in a browser, like the FAC buyer (user,
       # 2026-12-11; A stays plain HTTP): own profile data/boil_b_profile_buy, port 9297.
+      # Plain Chromium on tw61; Camoufox on the backup tw8525 (see there).
       order_mode: browser
+      # The service runs in .venv-fox for that Camoufox; Chromium stays the
+      # 1.60 build B always had in .venv.
+      chrome_executable: /root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers/chromium-1223/chrome-linux64/chrome
       proxy: socks5://127.0.0.1:1092
       exit_name: tw61
       # Asleep until a sale signal (user, 2026-12-11): B sends nothing to BOIL
@@ -454,8 +458,12 @@ boil_autobuy:
       # (TANet, another ASN than the 61 IP), :1093 in boil-exit-tw61, B's
       # alone. Was [] since 12-15 (TW-4876 left the sub). Never empty this
       # key: without it B would inherit A's 158.
+      # Camoufox there (user, 2026-12-31): the 17:16 test's plain Chromium
+      # spun on Cloudflare's challenge for 61 s (no box to click). Same IP;
+      # B's one Camoufox identity data/boil_b_profile.fox.json, profiles
+      # <profile>_fox; tw61 stays Chromium.
       backup_exits:
-        - {name: tw8525, proxy: "socks5://127.0.0.1:1093"}
+        - {name: tw8525, proxy: "socks5://127.0.0.1:1093", browser: camoufox}
     # Lottery account C (user, 2026-12-15; a coworker's own account, login in
     # data/boil_c_account.env, never in git): $115 balance, buys only the blind
     # box. boil-autobuy-c.service (--account c). Every browser of it is
