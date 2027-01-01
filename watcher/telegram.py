@@ -1093,8 +1093,35 @@ def format_route_region_fallback(country: str, entry: Dict[str, Any]) -> str:
             "现在测的：Misaka 官网测速 IP %s" % html.escape(str(entry.get("test_ipv4"))),
             "方向：去程（中国大陆 → Misaka），用 Globalping 的大陆电信/联通/移动测试点",
             "",
-            "去程和原来的回程分开建基线，精品线路（CN2/9929/10099/CMIN2 等）有变化照样通知；"
+            "去程只看各运营商有没有走精品线路（CN2/9929/10099/CMIN2 等），有变化才通知；"
+            "测试点换城市或个别轮次测不到不通知，连续 24 小时都测不成才通知；"
             "ping.sx 测试点恢复后自动改回回程并通知。",
+        ]
+    )
+
+
+def format_route_globalping_outage(
+    country: str, entry: Dict[str, Any], reminder: bool = False
+) -> str:
+    return "\n".join(
+        [
+            "<b>⚠️ Misaka 线路监控：%s去程%s</b>"
+            % (html.escape(_region_name(country)), "仍然测不了（提醒）" if reminder else "一直测不了"),
+            "",
+            "开始：%s" % _time(entry.get("since")),
+            "最近错误：%s" % html.escape(str(entry.get("last_error") or "未知")[:300]),
+            "",
+            "Globalping 上大陆电信/联通/移动的测试点都用不了；其他地区照常检测，恢复后会再通知。",
+        ]
+    )
+
+
+def format_route_globalping_back(country: str, entry: Dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "<b>✅ Misaka 线路监控：%s去程恢复检测</b>" % html.escape(_region_name(country)),
+            "",
+            "测不了开始：%s" % _time(entry.get("since")),
         ]
     )
 

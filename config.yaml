@@ -41,6 +41,10 @@ route_watch:
   # region (去程; own baselines; TG on the switch and the switch back). The
   # probe of the last run is reused; another probe only moves the baseline.
   # 3 MTRs per cycle to Globalping, none to Misaka; ~5 s apart.
+  # 2027-01-01 (user): 去程 only compares whether each carrier uses a premium
+  # line (CN2/9929/10099/CMIN2), so a probe in another city keeps the
+  # baseline; a carrier without a probe waits for the next cycle, quietly;
+  # TG only when no carrier could be measured for outage_alert_hours.
   # 2026-12-27 (user): TG once when a TW route stays under 100 ms for 2
   # measurements in a row (the line may have become full GIA), once when it
   # is back above. Not HK: its plain lines are already under 100 ms.
@@ -53,6 +57,7 @@ route_watch:
     api: https://api.globalping.io/v1
     request_spacing_seconds: 5
     poll_seconds: 4
+    outage_alert_hours: 24
     sources:
       telecom_guangdong:
         - {country: CN, asn: 4134, city: Dongguan}

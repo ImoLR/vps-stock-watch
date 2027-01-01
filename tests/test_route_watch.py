@@ -886,17 +886,93 @@ class RouteGlobalpingTests(unittest.TestCase):
         self.assertTrue(self.watcher.run_cycle())
         self.assertEqual(len(self.messages), 2)
 
-    def test_other_source_probe_is_a_new_baseline_not_a_change(self):
+    def test_other_source_probe_with_same_premium_lines_is_quiet(self):
         self.assertTrue(self.watcher.run_cycle())
         key = "gp-TW:telecom_guangdong"
         self.gp.missing.add("m1")  # the old probe went offline
-        self.gp.hops_by_asn[4134] = [h for h in self.gp.hops_by_asn[4134] if not h[0].startswith("59.43")]
-        self.store.data["routes"][key]["current"]["source_probe_id"] = "globalping:4134:Other:x"
         self.store.data["routes"][key]["baseline"]["source_probe_id"] = "globalping:4134:Other:x"
+        # Another transit after CN2: the premium line is the same, no TG.
+        hops = self.gp.hops_by_asn[4134]
+        self.gp.hops_by_asn[4134] = [
+            ("129.250.1.1", [2914]) if ip == "63.218.211.65" else (ip, asns) for ip, asns in hops
+        ]
+        self.resolver.mapping["129.250.1.1"] = {"asn": "AS2914", "asn_number": "2914", "asn_org": "", "prefix": ""}
         for _ in range(3):
             self.assertTrue(self.watcher.run_cycle())
         self.assertEqual(len(self.messages), 1)  # only the fallback notice
-        self.assertNotIn("AS4809", self.store.data["routes"][key]["baseline"]["normalized_asn_path"])
+        baseline = self.store.data["routes"][key]["baseline"]
+        self.assertIn("AS2914", baseline["normalized_asn_path"])  # latest path kept
+        self.assertIn("AS4809", baseline["normalized_asn_path"])
+
+    def test_premium_line_lost_is_told_even_from_another_probe(self):
+        self.assertTrue(self.watcher.run_cycle())
+        key = "gp-TW:telecom_guangdong"
+        self.gp.missing.add("m1")
+        self.store.data["routes"][key]["baseline"]["source_probe_id"] = "globalping:4134:Other:x"
+        self.gp.hops_by_asn[4134] = [h for h in self.gp.hops_by_asn[4134] if not h[0].startswith("59.43")]
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)  # once: not confirmed yet
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("精品线路：CN2 → 无", self.messages[1])
+        self.assertIn("去程", self.messages[1])
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+
+    def test_one_carrier_without_probe_waits_quietly(self):
+        self.config["targets"].append(target("unicom_guangdong", "China Unicom"))
+        self.config["globalping"]["sources"]["unicom_guangdong"] = [{"country": "CN", "asn": 4837}]
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertIn("gp-TW:telecom_guangdong", self.store.data["routes"])
+        self.assertNotIn("gp-TW:unicom_guangdong", self.store.data["routes"])
+        self.assertIn("TW", self.store.data["fallback_regions"])
+        self.assertEqual(len(self.messages), 1)  # only the fallback notice
+
+    def test_globalping_gap_is_quiet_until_24_hours(self):
+        self.assertTrue(self.watcher.run_cycle())
+        since = self.store.data["fallback_regions"]["TW"]["since"]
+        hops = self.gp.hops_by_asn
+        self.gp.hops_by_asn = {}
+        self.gp.missing.add("m1")
+        for _ in range(3):
+            self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)  # only the fallback notice
+        self.assertEqual(self.store.data["skipped_regions"], {})
+        self.assertEqual(self.store.data["fallback_regions"]["TW"]["since"], since)
+        self.assertIn("gp-TW", self.store.data["nodes"])
+        self.store.data["globalping_outage"]["TW"]["since"] = "2026-01-01T00:00:00Z"
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("台湾去程一直测不了", self.messages[1])
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.store.data["globalping_outage"]["TW"]["alerted_at"] = "2026-01-01T00:00:00Z"
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn("仍然测不了（提醒）", self.messages[2])
+        self.gp.hops_by_asn = hops
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 4)
+        self.assertIn("台湾去程恢复检测", self.messages[3])
+        self.assertEqual(self.store.data["globalping_outage"], {})
+
+    def test_probe_that_stops_short_tries_the_next_choice(self):
+        self.assertTrue(self.watcher.run_cycle())
+        original = self.gp.get
+        calls = []
+
+        def short_once(url, timeout=None):
+            response = original(url, timeout)
+            calls.append(url)
+            if len(calls) == 1:  # the reused probe of the 2nd cycle
+                hops = response._value["results"][0]["result"]["hops"]
+                response._value["results"][0]["result"]["hops"] = hops[:-1]
+            return response
+
+        self.gp.get = short_once
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(self.gp.posts[-1]["locations"][0]["asn"], 4134)
+        self.assertEqual(len(self.messages), 1)
 
     def test_offline_reused_probe_takes_the_configured_sources(self):
         # 12-28..29: the reused measurement IDs were accepted but came back

@@ -81,6 +81,7 @@ def empty_route_state() -> Dict[str, Any]:
         "skipped_regions": {},
         "subnet_regions": {},
         "fallback_regions": {},
+        "globalping_outage": {},
         "nodes": {},
         "targets": {},
         "routes": {},
@@ -244,6 +245,8 @@ class MisakaRouteWatcher:
         # Focus regions measured through Globalping (CN -> Misaka) because
         # their ping.sx probe could not: country -> {reason, test_ipv4}.
         self.fallback_regions: Dict[str, Dict[str, Any]] = {}
+        # Fallback regions Globalping could not measure this cycle: country -> error.
+        self.globalping_failed: Dict[str, str] = {}
         self.region_map: Dict[str, Any] = {}
         self.directory: Dict[str, Any] = {}
         self._cycle_lock = threading.Lock()
@@ -264,6 +267,7 @@ class MisakaRouteWatcher:
         self.skipped_regions = {}
         self.subnet_regions = {}
         self.fallback_regions = {}
+        self.globalping_failed = {}
         try:
             nodes = self.discover_nodes()
             targets = self._targets()
@@ -318,6 +322,16 @@ class MisakaRouteWatcher:
                     )
                 except RouteWatchError as exc:
                     LOG.warning("Misaka Route Watch Globalping %s failed: %s", country, exc)
+                    previous = (self.store.data.get("fallback_regions") or {}).get(country)
+                    if previous:
+                        # Already on Globalping: one cycle without a probe is
+                        # quiet; TG only after outage_alert_hours (user, 2027-01-01).
+                        self.skipped_regions.pop(country)
+                        self.fallback_regions[country] = {
+                            key: value for key, value in previous.items() if key != "since"
+                        }
+                        self.globalping_failed[country] = str(exc)
+                        continue
                     self.skipped_regions[country] = "%s; Globalping 反向也测不了：%s" % (
                         self.skipped_regions[country], exc,
                     )
@@ -392,6 +406,7 @@ class MisakaRouteWatcher:
                     messages.append(format_route_region_matched(country, entry, matched))
             messages.extend(self._change_messages(changes, targets))
             messages.extend(self._latency_messages())
+            messages.extend(self._globalping_outage_messages())
             for message in messages:
                 self._send(message)
             LOG.info(
@@ -882,25 +897,34 @@ class MisakaRouteWatcher:
                     "current": snapshot,
                 }
             )
+            # Globalping 去程 (user, 2027-01-01): only whether the carrier
+            # uses a premium line counts, so a probe in another city (the
+            # volunteer probes come and go) keeps the baseline.
+            premium_only = node_map[node_id].get("source") == "globalping"
+            compare = _compare_key(snapshot, premium_only)
             if first_run or not isinstance(baseline, dict):
                 entry["baseline"] = snapshot
                 entry["candidate"] = None
-            elif str(baseline.get("source_probe_id")) != str(snapshot.get("source_probe_id")):
-                # Another Globalping source probe (the old one went offline):
-                # another start point, so a new baseline, not a route change.
+            elif not premium_only and str(baseline.get("source_probe_id")) != str(
+                snapshot.get("source_probe_id")
+            ):
+                # Another source probe: another start point, so a new baseline.
                 LOG.info(
                     "Misaka Route Watch new baseline route=%s source %s -> %s",
                     key, baseline.get("source_probe_id"), snapshot.get("source_probe_id"),
                 )
                 entry["baseline"] = snapshot
                 entry["candidate"] = None
-            elif snapshot["fingerprint"] == baseline.get("fingerprint"):
+            elif compare == _compare_key(baseline, premium_only):
+                if premium_only:
+                    # Same premium lines: the latest path is the one shown later.
+                    entry["baseline"] = snapshot
                 entry["candidate"] = None
             else:
                 candidate = entry.get("candidate")
                 if (
                     isinstance(candidate, dict)
-                    and candidate.get("fingerprint") == snapshot["fingerprint"]
+                    and candidate.get("fingerprint") == compare
                 ):
                     count = int(candidate.get("count", 0)) + 1
                     candidate.update(
@@ -908,7 +932,7 @@ class MisakaRouteWatcher:
                     )
                 else:
                     candidate = {
-                        "fingerprint": snapshot["fingerprint"],
+                        "fingerprint": compare,
                         "count": 1,
                         "snapshot": snapshot,
                         "first_seen_at": now,
@@ -952,12 +976,16 @@ class MisakaRouteWatcher:
         # A skipped region's node stays listed (marked) so the status shows it.
         old_nodes = previous.get("nodes") or {}
         for node_id, node in old_nodes.items():
-            if (
-                isinstance(node, dict)
-                and node.get("country_code") in skipped
-                and node_id not in node_map
-            ):
+            if not isinstance(node, dict) or node_id in node_map:
+                continue
+            if node.get("country_code") in skipped:
                 node_map[node_id] = dict(node, skipped=True)
+            elif (
+                node.get("source") == "globalping"
+                and node.get("country_code") in self.globalping_failed
+            ):
+                # Not measured this cycle only; its routes keep their baselines.
+                node_map[node_id] = node
         old_subnet = previous.get("subnet_regions") or {}
         subnet = {
             country: dict(
@@ -1072,6 +1100,39 @@ class MisakaRouteWatcher:
             messages.append(format_route_latency(back, threshold, confirm, low=False))
         return messages
 
+    def _globalping_outage_messages(self) -> List[str]:
+        """A Globalping region no carrier could be measured in for
+        ``globalping.outage_alert_hours`` (user, 2027-01-01: single cycles
+        without a probe stay quiet): TG once, every alert_repeat_hours
+        while it lasts, and once when it is measured again."""
+        from .telegram import format_route_globalping_back, format_route_globalping_outage
+
+        config = self.config.get("globalping") or {}
+        after = float(config.get("outage_alert_hours", 24)) * 3600
+        repeat = float(self.config.get("alert_repeat_hours", 12)) * 3600
+        data = self.store.data
+        old = data.get("globalping_outage") or {}
+        state: Dict[str, Dict[str, Any]] = {}
+        messages = []
+        now = utc_now()
+        for country, error in self.globalping_failed.items():
+            entry = dict(old.get(country) or {"since": now})
+            entry["last_error"] = error
+            if not entry.get("alerted_at"):
+                if _age(entry["since"]) >= after:
+                    entry["alerted_at"] = now
+                    messages.append(format_route_globalping_outage(country, entry))
+            elif _age(entry.get("reminded_at") or entry["alerted_at"]) >= repeat:
+                entry["reminded_at"] = now
+                messages.append(format_route_globalping_outage(country, entry, reminder=True))
+            state[country] = entry
+        for country, entry in old.items():
+            if country not in state and entry.get("alerted_at") and country in self.fallback_regions:
+                messages.append(format_route_globalping_back(country, entry))
+        data["globalping_outage"] = state
+        self.store.save()
+        return messages
+
     def _globalping_regions(self) -> List[str]:
         config = self.config.get("globalping") or {}
         return [str(value).upper() for value in config.get("regions") or []]
@@ -1139,20 +1200,29 @@ class MisakaRouteWatcher:
             "region_id": str(region.get("id") or ""),
         }
         snapshots: Dict[str, Dict[str, Any]] = {}
+        errors = []
         spacing = float((self.config.get("globalping") or {}).get("request_spacing_seconds", 5))
         for index, target in enumerate(targets):
             if index:
                 time.sleep(spacing)
             key = self.route_key(node, target)
-            raw = self.measure_globalping_route(node, target)
-            raw_attempts[key] = raw
             inbound = {
                 "id": target["id"],
                 "operator": target["operator"],
                 "label": target.get("label"),
                 "ip": address,
             }
-            snapshots[key] = self.enrich_and_normalize(raw, node, inbound, cache, org_cache)
+            try:
+                raw = self.measure_globalping_route(node, target)
+                raw_attempts[key] = raw
+                snapshots[key] = self.enrich_and_normalize(raw, node, inbound, cache, org_cache)
+            except RouteWatchError as exc:
+                # One carrier without a usable probe this cycle waits for the
+                # next one; the others still count (user, 2027-01-01).
+                LOG.warning("Misaka Route Watch Globalping %s skipped %s: %s", country, target["id"], exc)
+                errors.append("%s: %s" % (target["id"], exc))
+        if not snapshots:
+            raise RouteWatchError("; ".join(errors) or "no target")
         return node, snapshots
 
     def measure_globalping_route(
@@ -1235,10 +1305,11 @@ class MisakaRouteWatcher:
                     }
                 )
             if not any(hop.get("ip") == node["test_ipv4"] for hop in raw_hops):
-                raise RouteWatchError(
-                    "Globalping MTR from AS%s %s did not reach %s"
-                    % (probe.get("asn"), probe.get("city"), node["test_ipv4"])
+                # 12-30 Guilin: one probe's trace stopped short; try the next.
+                last_error = "MTR from AS%s %s did not reach %s" % (
+                    probe.get("asn"), probe.get("city"), node["test_ipv4"],
                 )
+                continue
             label = "AS%s %s %s" % (probe.get("asn"), probe.get("network") or "", probe.get("city") or "")
             return {
                 "report_id": measurement_id,
@@ -1368,6 +1439,12 @@ def premium_networks(snapshot: Dict[str, Any]) -> List[str]:
     path = snapshot.get("normalized_asn_path") if isinstance(snapshot, dict) else None
     values = set(path) if isinstance(path, list) else set()
     return [label for asn, label in PREMIUM_NETWORKS.items() if asn in values]
+
+
+def _compare_key(snapshot: Dict[str, Any], premium_only: bool) -> str:
+    if premium_only:
+        return "premium:" + ",".join(premium_networks(snapshot))
+    return str(snapshot.get("fingerprint"))
 
 
 def route_features(path: Iterable[str]) -> List[str]:
