@@ -12,7 +12,7 @@ EnvironmentFile=/root/projects/vps-stock-watch/vps-stock-watch/.env
 Environment=PLAYWRIGHT_BROWSERS_PATH=/root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers
 # Asleep until a sale signal; then a plain Chromium on a virtual display passes
 # Cloudflare on tw61 and clicks the order through. Since 2026-12-31 the backup
-# exit (tw8554) is Camoufox (watcher.fox), so the service runs in .venv-fox
+# exit (tw9617) is Camoufox (watcher.fox), so the service runs in .venv-fox
 # (Playwright 1.62; config.yaml pins Chromium to the 1.60 build it had) with
 # the Camoufox build under $XDG_CACHE_HOME/camoufox, on C/D/E's screen size.
 Environment=XDG_CACHE_HOME=/root/hen-stealth/home/.cache

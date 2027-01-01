@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh the TW campus subscription for BOIL account B's exit (boil-exit-tw61) and keep its nodes on their IPs: TW-4789 61.61.100.10, backup TW-8554 140.127.170.242 (watcher.tw_sub_refresh)
+Description=Refresh the TW campus subscription for BOIL account B's exit (boil-exit-tw61) and keep its nodes on their IPs: TW-4789 61.61.100.10, backup TW-9617 140.127.157.159 (watcher.tw_sub_refresh)
 After=network-online.target boil-exit-tw61.service
 Wants=network-online.target
 

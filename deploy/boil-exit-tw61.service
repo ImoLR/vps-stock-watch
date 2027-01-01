@@ -1,12 +1,12 @@
 [Unit]
-Description=SOCKS exits for boil-autobuy-b (account B): xray VLESS to the TW sub's nodes TW-4789 (:1092, 61.61.100.10 AS9919, main) and TW-8554 (:1093, 140.127.170.242 TANet, backup)
+Description=SOCKS exits for boil-autobuy-b (account B): xray VLESS to the TW sub's nodes TW-4789 (:1092, 61.61.100.10 AS9919, main) and TW-9617 (:1093, 140.127.157.159 TANet, backup)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 # /etc/boil-exit-tw61/config.json (0600, holds the sub's UUIDs; not in git):
-# socks inbounds 127.0.0.1:1092 -> TW-4789, 127.0.0.1:1093 -> TW-8554 (since 2026-12-31 evening; TW-8525 140.127.157.164
-# never passed BOIL's Cloudflare; before 12-15 TW-4876).
+# socks inbounds 127.0.0.1:1092 -> TW-4789, 127.0.0.1:1093 -> TW-9617 (since 2027-01-01; TW-8525 140.127.157.164
+# never passed BOIL's Cloudflare, TW-8554 140.127.170.242 timed out on BOIL; before 12-15 TW-4876).
 ExecStart=/usr/local/bin/xray run -c /etc/boil-exit-tw61/config.json
 Restart=always
 RestartSec=20

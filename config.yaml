@@ -417,7 +417,7 @@ boil_autobuy:
   # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
   # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10
   # (AS9919 Taoyuan, the friend's TW sub): node TW-4789 :1092,
-  # boil-exit-tw61.service (xray); backup TW-8554 :1093 since 12-31. The PQS TW box's IP
+  # boil-exit-tw61.service (xray); backup TW-9617 :1093 since 2027-01-01. The PQS TW box's IP
   # (:1091) is the lottery account C's alone. Its own trigger queue (the relay
   # and the monitor fan each trigger out), files, browser profile and port.
   accounts:
@@ -441,7 +441,7 @@ boil_autobuy:
       clearance_file: data/boil_b_clearance.json
       # Orders clicked through in a browser, like the FAC buyer (user,
       # 2026-12-11; A stays plain HTTP): own profile data/boil_b_profile_buy, port 9297.
-      # Plain Chromium on tw61; Camoufox on the backup tw8554 (see there).
+      # Plain Chromium on tw61; Camoufox on the backup tw9617 (see there).
       order_mode: browser
       # The service runs in .venv-fox for that Camoufox; Chromium stays the
       # 1.60 build B always had in .venv.
@@ -454,18 +454,22 @@ boil_autobuy:
       # it: renew, log in, buy as usual.
       dormant: true
       wake_slot: 1  # on an alert window: wakes 5-15 s after it opens (user, 2026-12-15; 5-15 s since 12-18, was 10-20)
-      # Backup (user, 2026-12-31): TW-8554 of the same TW sub, 140.127.170.242
+      # Backup (user, 2026-12-31): TW-9617 of the same TW sub, 140.127.157.159
       # (TANet, another ASN than the 61 IP), :1093 in boil-exit-tw61, B's
       # alone. Was [] since 12-15 (TW-4876 left the sub). Never empty this
       # key: without it B would inherit A's 158.
       # Camoufox there (user, 2026-12-31): first TW-8525 140.127.157.164,
       # where Cloudflare's challenge never passed (17:16 plain Chromium spun
       # 61 s; 20:43 Camoufox, box clicked 5 times, 60 s): that IP is dropped,
-      # TW-9617 140.127.157.159 is in its /24, so TW-8554 since 20:46.
+      # TW-8554 140.127.170.242 from 20:46: its 2027-01-01 10:37 test never
+      # reached BOIL (trace through it timed out; again once at 11:43, fine
+      # in between and to other sites), dropped too (user). TW-9617
+      # 140.127.157.159 since 11:53, the sub's last stable node, though in
+      # TW-8525's /24 (user chose it over scanning for another IP).
       # B's one Camoufox identity data/boil_b_profile.fox.json, profiles
       # <profile>_fox; tw61 stays Chromium.
       backup_exits:
-        - {name: tw8554, proxy: "socks5://127.0.0.1:1093", browser: camoufox}
+        - {name: tw9617, proxy: "socks5://127.0.0.1:1093", browser: camoufox}
     # Lottery account C (user, 2026-12-15; a coworker's own account, login in
     # data/boil_c_account.env, never in git): $115 balance, buys only the blind
     # box. boil-autobuy-c.service (--account c). Every browser of it is
@@ -568,14 +572,15 @@ voice_guard:
 # 2026-12-17: the entry address changed and B's tunnel died unnoticed).
 # Telegram: morning summary + changes/problems. tw-sub-refresh.timer.
 # B's backup exit (user, 2026-12-31) is kept the same way from the same fetch.
-# Backup TW-8554 since 12-31 evening (TW-8525 140.127.157.164 never passed
-# BOIL's Cloudflare); TW-9617 140.127.157.159 (TW-8525's /24) stays unused.
+# Backup TW-9617 140.127.157.159 since 2027-01-01 11:53 (TW-8525
+# 140.127.157.164 never passed BOIL's Cloudflare; TW-8554 140.127.170.242
+# timed out on BOIL at its test).
 tw_sub_refresh:
   enabled: true
   node: TW-4789
   want_ip: 61.61.100.10
   backups:
-    - {name: tw8554, node: TW-8554, want_ip: 140.127.170.242, outbound_tag: tw8554, socks: "127.0.0.1:1093"}
+    - {name: tw9617, node: TW-9617, want_ip: 140.127.157.159, outbound_tag: tw9617, socks: "127.0.0.1:1093"}
 
 # Daily exit check (user, 2026-12-26; watcher.exit_check, exit-check.timer
 # 06:10 TW, after the 04:00 IP changes): one Cloudflare trace request through
@@ -584,7 +589,7 @@ tw_sub_refresh:
 # Problems (checked again after 5 min) -> TG; all good -> log only.
 exit_check:
   enabled: true
-  expect_ip: {tw61: 61.61.100.10, tw8554: 140.127.170.242, nexkr: 218.50.130.172}
+  expect_ip: {tw61: 61.61.100.10, tw9617: 140.127.157.159, nexkr: 218.50.130.172}
 
 suspicious_keywords:
   - test
