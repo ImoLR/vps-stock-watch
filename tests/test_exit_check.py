@@ -91,6 +91,21 @@ class ExitCheckTest(unittest.TestCase):
         self.assertIn("应该是 61.61.100.10",
                       ec.problems_of(exit_, {"ip": "61.61.100.11"}, {"expect_ip": {"tw61": "61.61.100.10"}})[0])
 
+    def test_exits_that_follow_their_node_expect_the_ip_last_seen(self):
+        """B's backups (user, 2027-01-01) may change IP: the one tw_sub_refresh saw last counts."""
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"tw_sub_refresh": {"data_dir": tmp, "backups": [
+                {"name": "tw26021", "want_ip": "60.249.1.53", "follow": "node"},
+                {"name": "tw22524", "want_ip": "124.218.128.141", "follow": "node"},
+                {"name": "fixed", "want_ip": "1.2.3.4"}]}}
+            self.assertEqual(ec.followed_ips(config), {"tw26021": "60.249.1.53", "tw22524": "124.218.128.141"})
+            (Path(tmp) / "state.json").write_text(json.dumps({"backups": {"tw26021": {"ip": "60.249.9.9"}}}))
+            self.assertEqual(ec.followed_ips(config)["tw26021"], "60.249.9.9")
+        self.assertEqual(ec.followed_ips({}), {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,20 @@ def problems_of(exit_: Dict[str, Any], seen: Dict[str, str], cfg: Dict[str, Any]
     return out
 
 
+def followed_ips(config: Dict[str, Any]) -> Dict[str, str]:
+    """IPs of the TW sub exits that follow their node (``follow: node`` in
+    tw_sub_refresh, user 2027-01-01): the IP that refresh last saw, not a
+    fixed one (it may change; the refresh tells that and has it tested)."""
+    sub = config.get("tw_sub_refresh") or {}
+    lines = [item for item in sub.get("backups") or [] if item.get("follow") == "node"]
+    try:
+        state = json.loads((Path(str(sub.get("data_dir") or "data/tw_sub")) / "state.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    return {str(item["name"]): str(((state.get("backups") or {}).get(item["name"]) or {}).get("ip")
+                                   or item["want_ip"]) for item in lines}
+
+
 class ExitCheck:
     def __init__(self, config: Dict[str, Any], cfg: Dict[str, Any], telegram: Optional[TelegramClient]):
         self.cfg = cfg
@@ -195,6 +209,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     config = load_config(args.config)
     cfg = dict(DEFAULTS)
     cfg.update(config.get("exit_check") or {})
+    cfg["expect_ip"] = dict(cfg.get("expect_ip") or {}, **followed_ips(config))
     if not cfg["enabled"]:
         LOG.info("exit_check is disabled in the config")
         return 0

@@ -168,6 +168,62 @@ class RefresherRunTest(unittest.TestCase):
             self.assertIn("B 号照常能抢", text)
             self.assertNotIn("B 号抢不了", text)
 
+    def test_follow_node_line_keeps_its_node_and_has_a_new_ip_tested(self):
+        """B's backups since 2027-01-01 (user): a new IP is told and a BOIL
+        check scheduled, the node kept; an unchanged IP is left alone; a
+        node gone is told, never swapped."""
+        import json
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from unittest import mock
+
+        from watcher import tw_sub_refresh as tw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            refresher, telegram = self.refresher(tmp, hour=15)
+            refresher.cfg["backups"] = [{"name": "tw26021", "node": "TW-26021", "want_ip": "60.249.1.53",
+                                         "outbound_tag": "tw26021", "socks": "127.0.0.1:1093", "follow": "node"}]
+            config_path = Path(refresher.cfg["xray_config"])
+            config = json.loads(config_path.read_text())
+            config["outbounds"].append(outbound_of(parse_sub(sub(("u7", "45.78.30.28", "TW-26021")))[0], "tw26021"))
+            config_path.write_text(json.dumps(config))
+            raw = sub(("u1", "45.78.30.28", "🇹🇼TW-4789"), ("u7", "45.78.30.28", "TW-26021"))
+            ips = {"127.0.0.1:1092": "61.61.100.10", "127.0.0.1:1093": "60.249.1.53"}
+
+            def run(raw=raw):
+                with mock.patch.object(refresher, "fetch", return_value=(raw, "")), \
+                        mock.patch.object(tw, "trace", side_effect=lambda socks, timeout=20: ips[socks]), \
+                        mock.patch.object(refresher, "scan_for") as scan, \
+                        mock.patch.object(refresher, "schedule_test",
+                                          return_value=datetime(2027, 1, 1, 17, 5)) as test:
+                    code = refresher.run()
+                scan.assert_not_called()
+                return code, test
+
+            code, test = run()
+            self.assertEqual(code, 0)
+            test.assert_not_called()
+            telegram.send.assert_not_called()  # nothing changed, not the summary hour
+            ips["127.0.0.1:1093"] = "60.249.9.9"
+            code, test = run()
+            self.assertEqual(code, 0)
+            test.assert_called_once()
+            self.assertEqual(test.call_args.args[1], "60.249.9.9")
+            text = telegram.send.call_args.args[0]
+            self.assertIn("TW-26021 的出口 IP 变了：60.249.1.53 → 60.249.9.9", text)
+            self.assertIn("已安排 01-01 17:05 测一次 BOIL", text)
+            self.assertEqual(refresher.state["backups"]["tw26021"]["ip"], "60.249.9.9")
+            self.assertEqual(refresher.state["backups"]["tw26021"]["node"], "TW-26021")
+            code, test = run()  # same new IP: not tested again
+            test.assert_not_called()
+            self.assertIn("IP 60.249.1.53 → 60.249.9.9", refresher.day_changes())
+            code, _ = run(sub(("u1", "45.78.30.28", "🇹🇼TW-4789")))
+            self.assertEqual(code, 2)
+            text = telegram.send.call_args.args[0]
+            self.assertIn("TW-26021 不在订阅里了", text)
+            self.assertIn("B 号照常能抢", text)
+
     def test_quota_and_expiry_warnings(self):
         from watcher.tw_sub_refresh import Refresher
 

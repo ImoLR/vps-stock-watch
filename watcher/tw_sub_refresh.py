@@ -19,10 +19,19 @@ nobody heard: the user wants every failure told). Each fetch is logged to
 history.jsonl so we learn when the subscription changes.
 
 ``backups`` (user, 2026-12-31): B's backup exit, another node of the same
-subscription on its own IP (TW-9617, 140.127.157.159 TANet, :1093), is kept
-the same way from the same fetch: changed fields applied, a node gone or off
+subscription on its own IP (TANet nodes until 2027-01-01), is kept the
+same way from the same fetch: changed fields applied, a node gone or off
 its IP replaced by another node on that IP, failures told (B can still buy
 through the main exit then).
+
+``follow: node`` on a backup (user, 2027-01-01): that exit stays on its node
+whatever IP it gets. Since 2027-01-01 B has two such backups, TW-26021
+(60.249.1.53 HiNet, :1093) and TW-22524 (124.218.128.141 AS9922, :1103),
+picked from a full scan after three TANet nodes failed. An IP that was
+tested fine is left alone while it holds (only the usual 1.1.1.1 trace each
+run); a new IP is told on Telegram and a logged-out BOIL check of it is
+scheduled (watcher.boil_exit_test); the node is kept either way. A node
+gone from the subscription is told, never swapped for another by itself.
 """
 from __future__ import annotations
 
@@ -65,8 +74,10 @@ DEFAULTS: Dict[str, Any] = {
     "problem_repeat_hours": 12,         # a lasting failure is told again this often
     "expire_warn_days": 3,              # the subscription ends within this: say so
     # More exits kept from the same subscription, each its own outbound in the
-    # same xray config: [{name, label, node, want_ip, outbound_tag, socks}].
+    # same xray config: [{name, label, node, want_ip, outbound_tag, socks,
+    # follow}]; ``name`` is the exit's name in boil_autobuy's backup_exits.
     "backups": [],
+    "test_account": "b",                # whose exits these are (boil_autobuy.accounts), for the BOIL check
 }
 
 MAIN_TAIL = "修好之前 B 号抢不了。"
@@ -360,6 +371,8 @@ class Refresher:
                 news.append("订阅里 %s 的%s变了，已更新隧道配置并重启。" % (name, "、".join(changed)))
         ip = trace(str(line["socks"]))
         entry["ip"] = ip
+        if line.get("follow") == "node":
+            return self.follow_node(line, state, node, name, ip, out)
         if node is None or ip != want:
             why = ("%s 不在订阅里了" % name if node is None else
                    "%s 现在出口是 %s，不是 %s" % (name, ip or "（不通）", want))
@@ -388,6 +401,37 @@ class Refresher:
             problem = "出口测试不通过：%s → %s（应该是 %s）" % (name, ip or "不通", want)
         out.update(name=name, ip=ip, ok=ip == want, problem="" if ip == want else problem)
         return out
+
+    def follow_node(self, line: Dict[str, Any], state: Dict[str, Any], node: Optional[Dict[str, str]],
+                    name: str, ip: str, out: Dict[str, Any]) -> Dict[str, Any]:
+        """A line that stays on its node (``follow: node``): a new IP is told
+        and gets a BOIL check scheduled; the node is never swapped by itself."""
+        known = str(state.get("ip") or line["want_ip"])
+        state["node"] = name
+        if node is None:
+            out.update(ip=ip, problem="%s 不在订阅里了（这条备用跟着节点走，不会自己换别的节点；要重新挑一个）" % name)
+            return out
+        if not ip:
+            out["problem"] = "出口测试不通过：%s → 不通（上次是 %s）" % (name, known)
+            return out
+        if ip != known:
+            try:
+                when = self.schedule_test(line, ip).strftime("%m-%d %H:%M")
+                test = "已安排 %s 测一次 BOIL（不登录），结果另发" % when
+            except Exception as exc:
+                LOG.exception("cannot schedule the BOIL check")
+                test = "⚠️ 自动安排 BOIL 测试失败（%s），要手动测" % str(exc)[:120]
+            out["news"].append("%s 的出口 IP 变了：%s → %s（节点照常用）；%s。" % (name, known, ip, test))
+            out["entry"]["ip_changed"] = [known, ip]
+            state.setdefault("ips", []).append({"t": datetime.now().isoformat(timespec="seconds"), "ip": ip})
+        state["ip"] = ip
+        state["last_ok"] = datetime.now().isoformat(timespec="seconds")
+        out.update(ip=ip, ok=True)
+        return out
+
+    def schedule_test(self, line: Dict[str, Any], ip: str) -> datetime:
+        from .boil_exit_test import schedule
+        return schedule(str(self.cfg["test_account"]), str(line["name"]), ip)
 
     def expire_warning(self, info: str) -> str:
         """Text when the subscription ends within expire_warn_days."""
@@ -443,9 +487,10 @@ class Refresher:
                 continue
             moves = []
             for label, part in [("", row)] + [("备用 ", part) for part in (row.get("backups") or {}).values()]:
-                if part.get("changed") or part.get("moved_to"):
+                if part.get("changed") or part.get("moved_to") or part.get("ip_changed"):
                     moves.append("%s%s" % (label, "；".join(part.get("changed") or [])
-                                           or "换到 %s" % part.get("moved_to")))
+                                           or ("换到 %s" % part["moved_to"] if part.get("moved_to") else
+                                               "%s IP %s → %s" % (part.get("node"), *part["ip_changed"]))))
             if moves:
                 lines.append("%s %s" % (at.strftime("%m-%d %H:%M"), "；".join(moves)))
             elif row.get("sub_changed"):
