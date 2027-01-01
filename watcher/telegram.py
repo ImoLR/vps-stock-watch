@@ -960,6 +960,11 @@ def format_route_changes(changes: List[Any], operator_target_count: int) -> str:
     new_features = set(current.get("features", []))
     feature_changes = ["+ %s" % item for item in sorted(new_features - old_features)]
     feature_changes.extend("- %s" % item for item in sorted(old_features - new_features))
+    old_premium, new_premium = premium_networks(previous), premium_networks(current)
+    if "CN2 GIA" in new_premium and "CN2 GT" in old_premium:
+        feature_changes.insert(0, "CN2 半程（GT）→ 全程（GIA）")
+    elif "CN2 GT" in new_premium and "CN2 GIA" in old_premium:
+        feature_changes.insert(0, "CN2 全程（GIA）→ 半程（GT）")
     target_labels = "、".join(
         str(change.target.get("label") or change.target.get("ip")) for change in changes
     )
@@ -1093,7 +1098,7 @@ def format_route_region_fallback(country: str, entry: Dict[str, Any]) -> str:
             "现在测的：Misaka 官网测速 IP %s" % html.escape(str(entry.get("test_ipv4"))),
             "方向：去程（中国大陆 → Misaka），用 Globalping 的大陆电信/联通/移动测试点",
             "",
-            "去程只看各运营商有没有走精品线路（CN2/9929/10099/CMIN2 等），有变化才通知；"
+            "去程只看各运营商有没有走精品线路（CN2/9929/10099/CMIN2 等，电信分 CN2 半程 GT / 全程 GIA），有变化才通知；"
             "测试点换城市或个别轮次测不到不通知，连续 24 小时都测不成才通知；"
             "ping.sx 测试点恢复后自动改回回程并通知。",
         ]

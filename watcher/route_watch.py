@@ -29,6 +29,8 @@ GLOBALPING_API = "https://api.globalping.io/v1"
 # Cymru has no origin for them; on a Globalping (CN -> Misaka) path they
 # are CN2 (AS4809).
 CN2_BACKBONE = ipaddress.ip_network("59.43.0.0/16")
+# ChinaNet's 163 backbone; before CN2 on a 去程 it means CN2 GT (半程).
+CHINANET_BACKBONE = ipaddress.ip_network("202.97.0.0/16")
 # Carrier premium networks, half or full premium alike. A confirmed route
 # change is only sent to Telegram when the old or the new path uses one of
 # these; other changes just move the baseline. CN2 GIA and CN2 GT share
@@ -901,7 +903,10 @@ class MisakaRouteWatcher:
             # uses a premium line counts, so a probe in another city (the
             # volunteer probes come and go) keeps the baseline.
             premium_only = node_map[node_id].get("source") == "globalping"
-            compare = _compare_key(snapshot, premium_only)
+            compare = str(snapshot.get("fingerprint"))
+            base_compare = str((baseline or {}).get("fingerprint"))
+            if premium_only and isinstance(baseline, dict):
+                compare, base_compare = _premium_keys(snapshot, baseline)
             if first_run or not isinstance(baseline, dict):
                 entry["baseline"] = snapshot
                 entry["candidate"] = None
@@ -915,9 +920,13 @@ class MisakaRouteWatcher:
                 )
                 entry["baseline"] = snapshot
                 entry["candidate"] = None
-            elif compare == _compare_key(baseline, premium_only):
-                if premium_only:
-                    # Same premium lines: the latest path is the one shown later.
+            elif compare == base_compare:
+                if premium_only and (
+                    "CN2" not in premium_networks(snapshot)
+                    or "CN2" in premium_networks(baseline)
+                ):
+                    # Same premium lines: the latest path is the one shown
+                    # later, unless it left GT/GIA undecided and the old one did not.
                     entry["baseline"] = snapshot
                 entry["candidate"] = None
             else:
@@ -1438,13 +1447,59 @@ def normalized_asn_path(hops: Iterable[Dict[str, Any]]) -> List[str]:
 def premium_networks(snapshot: Dict[str, Any]) -> List[str]:
     path = snapshot.get("normalized_asn_path") if isinstance(snapshot, dict) else None
     values = set(path) if isinstance(path, list) else set()
-    return [label for asn, label in PREMIUM_NETWORKS.items() if asn in values]
+    labels = [label for asn, label in PREMIUM_NETWORKS.items() if asn in values]
+    if "CN2" in labels and str(snapshot.get("source_probe_id") or "").startswith("globalping:"):
+        # 去程 only: GT vs GIA (user, 2027-01-01); "CN2" = could not tell.
+        labels[labels.index("CN2")] = _cn2_kind(snapshot) or "CN2"
+    return labels
 
 
-def _compare_key(snapshot: Dict[str, Any], premium_only: bool) -> str:
-    if premium_only:
-        return "premium:" + ",".join(premium_networks(snapshot))
-    return str(snapshot.get("fingerprint"))
+def _cn2_kind(snapshot: Dict[str, Any]) -> Optional[str]:
+    """CN2 on a Globalping 去程 (user, 2027-01-01: full GIA is premium,
+    half CN2 is not). From a mainland 163 probe, the 163 backbone
+    (202.97/16) before the first 59.43 hop is CN2 GT (半程); straight from
+    the province into 59.43 is CN2 GIA (全程). A silent hop right before
+    59.43 can hide a 202.97 hop (12-31 Dongguan), so that is None."""
+    hops = snapshot.get("raw_hops") or []
+    first = next(
+        (
+            index
+            for index, hop in enumerate(hops)
+            if _in_network(hop.get("ip"), CN2_BACKBONE)
+        ),
+        None,
+    )
+    if first is None:
+        return None
+    before = hops[:first]
+    if any(_in_network(hop.get("ip"), CHINANET_BACKBONE) for hop in before):
+        return "CN2 GT"
+    gap = []
+    for hop in reversed(before):
+        if hop.get("ip") and _public_ipv4(str(hop["ip"])):
+            break
+        gap.append(hop)
+    if any(not hop.get("ip") for hop in gap) or len(gap) == len(before):
+        return None
+    return "CN2 GIA"
+
+
+def _premium_keys(current: Dict[str, Any], baseline: Dict[str, Any]) -> Tuple[str, str]:
+    """Premium-line sets of a Globalping route; an undecided CN2 takes the
+    other side's GT/GIA reading, so a silent hop is never a change."""
+    values = [premium_networks(current), premium_networks(baseline)]
+    for side, other in ((0, 1), (1, 0)):
+        known = [item for item in values[other] if item in ("CN2 GT", "CN2 GIA")]
+        if known:
+            values[side] = [known[0] if item == "CN2" else item for item in values[side]]
+    return "premium:" + ",".join(values[0]), "premium:" + ",".join(values[1])
+
+
+def _in_network(value: Any, network: Any) -> bool:
+    try:
+        return ipaddress.ip_address(str(value)) in network
+    except ValueError:
+        return False
 
 
 def route_features(path: Iterable[str]) -> List[str]:

@@ -914,10 +914,53 @@ class RouteGlobalpingTests(unittest.TestCase):
         self.assertEqual(len(self.messages), 1)  # once: not confirmed yet
         self.assertTrue(self.watcher.run_cycle())
         self.assertEqual(len(self.messages), 2)
-        self.assertIn("精品线路：CN2 → 无", self.messages[1])
+        self.assertIn("精品线路：CN2 GIA → 无", self.messages[1])
         self.assertIn("去程", self.messages[1])
         self.assertTrue(self.watcher.run_cycle())
         self.assertEqual(len(self.messages), 2)
+
+    def _telecom_hops(self, backbone):
+        # Dongguan 01-01 18:25: province -> [163 backbone] -> 59.43 -> PCCW.
+        self.resolver.mapping["202.97.43.82"] = {"asn": "AS4134", "asn_number": "4134", "asn_org": "", "prefix": ""}
+        hops = [h for h in self.gp.hops_by_asn[4134] if h[0] not in ("202.97.43.82", None)]
+        at = next(i for i, h in enumerate(hops) if h[0].startswith("59.43"))
+        if backbone == "163":
+            hops.insert(at, ("202.97.43.82", [4134]))
+        elif backbone == "silent":
+            hops.insert(at, (None, []))
+        self.gp.hops_by_asn[4134] = hops
+
+    def test_cn2_gt_to_gia_is_told_and_a_silent_hop_is_not(self):
+        key = "gp-TW:telecom_guangdong"
+        self._telecom_hops("163")
+        self.assertTrue(self.watcher.run_cycle())
+        from watcher.route_watch import premium_networks
+
+        self.assertEqual(premium_networks(self.store.data["routes"][key]["baseline"]), ["CN2 GT"])
+        # 12-31 Dongguan: the 202.97 hop did not answer -> undecided, no change.
+        self._telecom_hops("silent")
+        for _ in range(3):
+            self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)  # only the fallback notice
+        self.assertEqual(premium_networks(self.store.data["routes"][key]["baseline"]), ["CN2 GT"])
+        # Straight from the province into 59.43: full GIA, told after 2 runs.
+        self._telecom_hops("none")
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("精品线路：CN2 GT → CN2 GIA", self.messages[1])
+        self.assertIn("CN2 半程（GT）→ 全程（GIA）", self.messages[1])
+        # An undecided run after GIA changes nothing either.
+        self._telecom_hops("silent")
+        for _ in range(2):
+            self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 2)
+        self._telecom_hops("163")
+        for _ in range(2):
+            self.assertTrue(self.watcher.run_cycle())
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn("CN2 全程（GIA）→ 半程（GT）", self.messages[2])
 
     def test_one_carrier_without_probe_waits_quietly(self):
         self.config["targets"].append(target("unicom_guangdong", "China Unicom"))
