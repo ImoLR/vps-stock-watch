@@ -1,0 +1,16 @@
+[Unit]
+Description=SOCKS exit for boil-autobuy-b, account B: SSH -D to the Fachost SeedNet box (facseednet.imgamer.top, SeedNet dynamic IPv4; B was registered from its IP): account B's only exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Key restricted on the box (mmwx node 14, production) to cloud.boil.network:443
+# and challenges.cloudflare.com:443 (the browser's Cloudflare check), like PQS;
+# its gai.conf prefers IPv4, so BOIL sees the IPv4.
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1104 -i /root/.ssh/id_ed25519_boil_b_fac -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=boil-facseed -o StrictHostKeyChecking=yes -o CheckHostIP=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes root@facseednet.imgamer.top
+Restart=always
+RestartSec=20
+MemoryMax=50M
+
+[Install]
+WantedBy=multi-user.target

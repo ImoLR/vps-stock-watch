@@ -1,5 +1,5 @@
 [Unit]
-Description=SOCKS exit for boil-autobuy-b, account B: SSH -D to PQS TW (HiNet, dynamic IPv4; BOIL is reached over its IPv6): account B's everyday exit
+Description=SOCKS exit for boil-autobuy-c, lottery account C: SSH -D to PQS TW (HiNet, dynamic IPv4): account C's only IPv4 exit (was account B's 12-11..12-14)
 After=network-online.target
 Wants=network-online.target
 

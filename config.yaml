@@ -420,9 +420,9 @@ boil_autobuy:
   # Every account is dormant anyway, so this costs no requests.
   quiet_hours: ""
   # Second main account (user, 2026-12-11; login in data/boil_b_account.env,
-  # never in git). Since 2026-12-15 (user) it goes out via 61.61.100.10
-  # (AS9919 Taoyuan, the friend's TW sub): node TW-4789 :1092,
-  # boil-exit-tw61.service (xray); backups TW-26021 :1093 + TW-22524 :1103 since 2027-01-01. The PQS TW box's IP
+  # never in git). Since 2027-01-02 (user) it goes out via the Fachost
+  # SeedNet box (boil-exit-facseed :1104, dynamic IPv4; see exit_name below).
+  # The PQS TW box's IP
   # (:1091) is the lottery account C's alone. Its own trigger queue (the relay
   # and the monitor fan each trigger out), files, browser profile and port.
   accounts:
@@ -446,39 +446,34 @@ boil_autobuy:
       clearance_file: data/boil_b_clearance.json
       # Orders clicked through in a browser, like the FAC buyer (user,
       # 2026-12-11; A stays plain HTTP): own profile data/boil_b_profile_buy, port 9297.
-      # Plain Chromium on tw61; Camoufox on the backups tw26021 / tw22524 (see there).
+      # Plain Chromium (B's identity in Camoufox, data/boil_b_profile.fox.json,
+      # is kept for an exit with browser: camoufox).
       order_mode: browser
       # The service runs in .venv-fox for that Camoufox; Chromium stays the
       # 1.60 build B always had in .venv.
       chrome_executable: /root/projects/vps-stock-watch/vps-stock-watch/.playwright-browsers/chromium-1223/chrome-linux64/chrome
-      proxy: socks5://127.0.0.1:1092
-      exit_name: tw61
+      # The Fachost SeedNet box's IP (user, 2027-01-02): facseednet.imgamer.top,
+      # mmwx node 14, SeedNet home-broadband dynamic IPv4 (112.105.122.221 on
+      # 01-02; the boil controller redials it now and then). B was registered
+      # from this IP (12-12) and A never used it. boil-exit-facseed.service,
+      # key restricted to BOIL + challenges.cloudflare.com, gai.conf prefers
+      # IPv4 there. Was tw61 = 61.61.100.10 of the friend's TW sub 12-15..01-02:
+      # every node of that sub failed Cloudflare (tw61 since at least 12-26,
+      # 01-02 10:47 test: 61 s, cart 403), so the sub is out.
+      proxy: socks5://127.0.0.1:1104
+      exit_name: facseed
       # Asleep until a sale signal (user, 2026-12-11): B sends nothing to BOIL
       # day to day (no renewals, no 09:05 or start-up login check); only A's
       # HK99U renews every 20-26 min. An alert window or an armed link wakes
       # it: renew, log in, buy as usual.
       dormant: true
       wake_slot: 1  # on an alert window: wakes 5-15 s after it opens (user, 2026-12-15; 5-15 s since 12-18, was 10-20)
-      # Backups (user, 2027-01-01), two nodes of the same TW sub, B's alone,
-      # both Camoufox (B's one identity data/boil_b_profile.fox.json, profiles
-      # <profile>_fox; tw61 stays Chromium), in boil-exit-tw61:
-      # - tw26021 :1093 = TW-26021 60.249.1.53 (HiNet AS3462 Taichung): same
-      #   name and IP from the 12-07 scan to the 01-01 one;
-      # - tw22524 :1103 = TW-22524 124.218.128.141 (AS9922 New Kaohsiung
-      #   Broadband): in every copy of the sub since 12-11 (user: the node
-      #   must be stable, its IP may change).
-      # Three ASNs for B's three exits. Both follow their node whatever IP it
-      # gets (tw_sub_refresh follow: node): a new IP -> TG + a logged-out
-      # BOIL check (watcher.boil_exit_test). Before: TANet TW-8525
-      # 140.127.157.164 (12-31, Cloudflare never passed), TW-8554
-      # 140.127.170.242 (01-01 10:37, did not reach BOIL), TW-9617
-      # 140.127.157.159 (01-01 16:23, Camoufox clicked the box 5 times, 61 s,
-      # not passed; same /24 as TW-8525) - all dropped. Was [] 12-15..12-30
-      # (TW-4876 left the sub). Never empty this key: without it B would
-      # inherit A's 158.
-      backup_exits:
-        - {name: tw26021, proxy: "socks5://127.0.0.1:1093", browser: camoufox}
-        - {name: tw22524, proxy: "socks5://127.0.0.1:1103", browser: camoufox}
+      # No backup since 2027-01-02: the friend's TW sub's backups (TW-26021
+      # 60.249.1.53, TW-22524 124.218.128.141; before them TANet TW-8525 /
+      # TW-8554 / TW-9617) all failed Cloudflare at BOIL, like tw61. A backup
+      # has to be a new IP of B's own (never one A, C, D or E used). Keep this
+      # key, even empty: without it B would inherit A's 158.
+      backup_exits: []
     # Lottery account C (user, 2026-12-15; a coworker's own account, login in
     # data/boil_c_account.env, never in git): $115 balance, buys only the blind
     # box. boil-autobuy-c.service (--account c). Every browser of it is
@@ -585,8 +580,11 @@ voice_guard:
 # (follow: node): a new IP is told and gets a BOIL check scheduled, an IP that
 # holds is left alone, a node gone is told (never swapped by itself). TANet
 # TW-8525 / TW-8554 / TW-9617 failed at BOIL and are dropped.
+# Off since 2027-01-02 (user): B left the sub for the Fachost SeedNet box
+# (every node of the sub failed Cloudflare); boil-exit-tw61 + this timer are
+# stopped and disabled, the settings below are kept for a way back.
 tw_sub_refresh:
-  enabled: true
+  enabled: false
   node: TW-4789
   want_ip: 61.61.100.10
   backups:
@@ -600,9 +598,9 @@ tw_sub_refresh:
 # Problems (checked again after 5 min) -> TG; all good -> log only.
 exit_check:
   enabled: true
-  # B's backups tw26021 / tw22524 follow their node: their IP is the one
-  # tw_sub_refresh saw last (exit_check.followed_ips), not fixed here.
-  expect_ip: {tw61: 61.61.100.10, nexkr: 218.50.130.172}
+  # B's facseed is a dynamic IP, nothing fixed (the check still wants IPv4
+  # and no IP shared with another account).
+  expect_ip: {nexkr: 218.50.130.172}
 
 suspicious_keywords:
   - test
