@@ -1063,9 +1063,9 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   `data/boil_b_account.env`（不进 git）、cookie、标记、优惠码、触发队列、浏览器 profile / 端口 9296、通行证文件）。
   TG 每条消息前面标 `[A号]` / `[B号]`，/autobuy 菜单里是两个抢购程序（boil、boil_b）。
   - 出口（2027-01-02 起，用户）：Fachost SeedNet 那台机器（`mmwx-facseed`，facseednet.imgamer.top，mmwx 节点 14）的
-    SeedNet 家宽动态 IPv4（01-02 是 112.105.122.221），`boil-exit-facseed.service` → :1104（`exit_name: facseed`），没有备用
-    （`backup_exits: []`）。B 号 12-12 就是用这台的 IP 注册的，A 号从没用过。那台机器上的钥匙只放行 `cloud.boil.network:443` 和
-    `challenges.cloudflare.com:443`，`/etc/gai.conf` 优先 IPv4（和 PQS、马年一样），fail2ban 放行 newbox104（备份 `*.bak-20270102-boil-b`）。
+    SeedNet 家宽动态 IPv4（01-02 是 112.105.122.221），`boil-exit-facseed.service` → :1104（`exit_name: facseed`）；备用（01-02，用户）
+    是同一台的 IPv6 `facseed-v6`（:1193，`boil-exit-v6` 骑在 :1104 上，01-02 是 2001:b011:b000:abb4:be24:11ff:fe6b:1823），IPv4 不行才用。B 号 12-12 就是用这台的 IP 注册的，A 号从没用过。那台机器上的钥匙只放行 `cloud.boil.network:443` 和
+    `challenges.cloudflare.com:443`（外加这两个域名的 5 个 IPv6 地址，和 PQS、马年一样写死），`/etc/gai.conf` 优先 IPv4（和 PQS、马年一样），fail2ban 放行 newbox104（备份 `*.bak-20270102-boil-b`）。
     朋友订阅那段下线了：订阅里测过的节点全都过不了 Cloudflare（下面这些，再加 tw61 自己 01-02 10:47 测试转圈 61 秒、cart 403，
     12-26 起就过不了），`boil-exit-tw61.service` 和 `tw-sub-refresh.timer` 已停用（`tw_sub_refresh.enabled: false`，设置留着备用）。
     以下是 12-15～01-02 的旧记录。
@@ -1188,7 +1188,7 @@ systemctl enable --now fac-autobuy`。改了触发钩子后，`fac-tg-watch` 和
   在本机把 BOIL 和验证域名解析成 IPv6 地址（`targetStrategy: ForceIPv6`），交给同一条 SSH 隧道，出口机就用它的 IPv6 连过去。
   `backup_exits` 里写 `family: ipv6`（IP 检查按这个，不报「走了 IPv6」）和 `via`（骑在哪条隧道上：那条断了它也算断）。
   实测 12-17：HK99U IPv6 普通 Chromium 8.7 秒过验证。PQS、TCS 的钥匙只放行 `cloud.boil.network` 这个名字，直接给 IPv6 地址会被拒，
-  12-17 起 PQS 那把钥匙另外放行这两个域名当时的 IPv6 地址（authorized_keys 里写死，Cloudflare 换地址就只是这条 IPv6 备用不通），C 号多了 `pqstw-v6`（:1191）；TCS 没有 IPv6（用户），D 号不加；tw61（B）那个节点没有 IPv6。
+  12-17 起 PQS 那把钥匙另外放行这两个域名当时的 IPv6 地址（authorized_keys 里写死，Cloudflare 换地址就只是这条 IPv6 备用不通），C 号多了 `pqstw-v6`（:1191），B 号 01-02 起多了 `facseed-v6`（:1193，同样写死）；TCS 没有 IPv6（用户），D 号不加；tw61（B）那个节点没有 IPv6。
 - **B 号出口自动跟订阅（2026-12-17～2027-01-02，用户；已停用，B 改走 facseed）**：12-17 发现 tw61 一连就断：订阅里 TW-4789 的入口地址变了
   （45.78.30.28 → 156.224.29.157），节点本身没变。`tw-sub-refresh.timer` 每 6 小时（03:20、09:20、15:20、21:20；用户 12-17：3 小时太勤了）跑 `watcher/tw_sub_refresh.py`：拉订阅
   （链接在 `data/tw_sub/sub.url`，不进 git），节点的入口地址 / UUID / path 变了就改 `/etc/boil-exit-tw61/config.json`（先备份）、

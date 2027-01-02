@@ -44,6 +44,15 @@
       "settings": {
         "udp": false
       }
+    },
+    {
+      "tag": "facseed",
+      "listen": "127.0.0.1",
+      "port": 1193,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
     }
   ],
   "outbounds": [
@@ -98,6 +107,19 @@
           }
         ]
       }
+    },
+    {
+      "tag": "facseed-v6",
+      "protocol": "socks",
+      "targetStrategy": "ForceIPv6",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 1104
+          }
+        ]
+      }
     }
   ],
   "routing": {
@@ -129,6 +151,13 @@
           "manian"
         ],
         "outboundTag": "manian-v6"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "facseed"
+        ],
+        "outboundTag": "facseed-v6"
       }
     ]
   }

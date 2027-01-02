@@ -468,12 +468,16 @@ boil_autobuy:
       # it: renew, log in, buy as usual.
       dormant: true
       wake_slot: 1  # on an alert window: wakes 5-15 s after it opens (user, 2026-12-15; 5-15 s since 12-18, was 10-20)
-      # No backup since 2027-01-02: the friend's TW sub's backups (TW-26021
-      # 60.249.1.53, TW-22524 124.218.128.141; before them TANet TW-8525 /
-      # TW-8554 / TW-9617) all failed Cloudflare at BOIL, like tw61. A backup
-      # has to be a new IP of B's own (never one A, C, D or E used). Keep this
-      # key, even empty: without it B would inherit A's 158.
-      backup_exits: []
+      # Backup since 2027-01-02 (user): the same box's IPv6 (SeedNet,
+      # 2001:b011:b000:abb4:be24:11ff:fe6b:1823 on 01-02; the /64 may change),
+      # last resort after its IPv4 like A's *-v6: boil-exit-v6 :1193 rides the
+      # :1104 tunnel; the key there also lets BOIL's and the challenge host's
+      # IPv6 addresses through (the 5 written into PQS / 马年 since 12-17).
+      # The friend's TW sub's backups (TW-26021, TW-22524; before them TANet
+      # TW-8525 / TW-8554 / TW-9617) all failed Cloudflare at BOIL, like tw61.
+      # Never drop this key: without it B would inherit A's 158.
+      backup_exits:
+        - {name: facseed-v6, proxy: "socks5://127.0.0.1:1193", family: ipv6, via: facseed}
     # Lottery account C (user, 2026-12-15; a coworker's own account, login in
     # data/boil_c_account.env, never in git): $115 balance, buys only the blind
     # box. boil-autobuy-c.service (--account c). Every browser of it is
